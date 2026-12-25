@@ -254,6 +254,69 @@ class UserDataAccess:
             )
         return self.get_transaction_by_id(tx_id)  # type: ignore[return-value]
 
+    def bulk_create_transactions(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Insert multiple transactions atomically in a single SQLite transaction."""
+        if not items:
+            return []
+        now = _utc_now()
+        created: List[Dict[str, Any]] = []
+        with get_connection() as conn:
+            for data in items:
+                tx_id = str(uuid.uuid4())
+                desc = str(data.get("description") or data.get("title") or "").strip() or "Transaction"
+                title = str(data.get("title") or desc).strip()
+                row_vals = (
+                    tx_id,
+                    self.user_id,
+                    title,
+                    str(data.get("merchant") or ""),
+                    desc,
+                    float(data["amount"]),
+                    str(data["type"]),
+                    str(data["category"]),
+                    data.get("predicted_category"),
+                    float(data["confidence"]) if data.get("confidence") is not None else None,
+                    str(data["date"]),
+                    str(data.get("payment_method") or "UPI"),
+                    str(data.get("notes") or ""),
+                    1 if data.get("is_recurring") else 0,
+                    1 if data.get("is_sample") else 0,
+                    now,
+                    now,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO transactions (
+                        id, user_id, title, merchant, description, amount, type, category,
+                        predicted_category, confidence, date, payment_method, notes, is_recurring,
+                        is_sample, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row_vals,
+                )
+                created.append(
+                    {
+                        "id": tx_id,
+                        "user_id": self.user_id,
+                        "title": title,
+                        "merchant": str(data.get("merchant") or ""),
+                        "description": desc,
+                        "amount": float(data["amount"]),
+                        "type": str(data["type"]),
+                        "category": str(data["category"]),
+                        "predicted_category": data.get("predicted_category"),
+                        "confidence": float(data["confidence"]) if data.get("confidence") is not None else None,
+                        "date": str(data["date"]),
+                        "payment_method": str(data.get("payment_method") or "UPI"),
+                        "notes": str(data.get("notes") or ""),
+                        "is_recurring": bool(data.get("is_recurring")),
+                        "is_sample": bool(data.get("is_sample")),
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                )
+        return created
+
     # ---- Sample Indian Ledger (clearly tagged demo data) ----
     SAMPLE_BUDGET_NAME = "Sample Budget (Demo)"
     SAMPLE_GOAL_PREFIX = "Sample Goal:"
@@ -343,6 +406,30 @@ class UserDataAccess:
                 (transaction_id, self.user_id),
             )
         return cur.rowcount > 0
+
+    def delete_all_transactions(self, clear_budgets: bool = False) -> Dict[str, int]:
+        """Reset all transactions (and optionally budgets & ML corrections) for this user."""
+        with get_connection() as conn:
+            corr_cur = conn.execute(
+                "DELETE FROM category_corrections WHERE user_id = ?",
+                (self.user_id,),
+            )
+            tx_cur = conn.execute(
+                "DELETE FROM transactions WHERE user_id = ?",
+                (self.user_id,),
+            )
+            budgets_removed = 0
+            if clear_budgets:
+                b_cur = conn.execute(
+                    "DELETE FROM budgets WHERE user_id = ?",
+                    (self.user_id,),
+                )
+                budgets_removed = b_cur.rowcount
+        return {
+            "transactions_removed": tx_cur.rowcount,
+            "corrections_removed": corr_cur.rowcount,
+            "budgets_removed": budgets_removed,
+        }
 
     # ---- Category Corrections (ML Feedback Loop) ----
     def get_category_corrections(self, limit: int = 500) -> List[Dict[str, Any]]:

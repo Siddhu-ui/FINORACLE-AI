@@ -63,8 +63,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setState({ user: hydrated, token, loading: false, initialized: true });
       return hydrated;
     } catch {
-      clearAuthToken();
-      setState({ user: null, token: null, loading: false, initialized: true });
+      // Only treat as signed out if the token was cleared on 401; preserve token on transient server restarts
+      const remaining = getAuthToken();
+      setState({ user: null, token: remaining, loading: false, initialized: true });
       return null;
     }
   }, []);

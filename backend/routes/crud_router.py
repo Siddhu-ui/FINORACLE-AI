@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from backend.auth.security import require_current_user
@@ -15,6 +15,7 @@ from backend.services.finance_math import (
     compute_period_summary,
     format_inr,
 )
+from backend.services.statement_parser import parse_statement_file
 
 router = APIRouter(tags=["Financial Data CRUD"])
 
@@ -43,6 +44,8 @@ class TransactionCreateRequest(BaseModel):
     description: str = Field(..., min_length=1, max_length=500)
     title: Optional[str] = None
     merchant: Optional[str] = None
+    predicted_category: Optional[str] = None
+    confidence: Optional[float] = None
     date: str = Field(..., min_length=8, max_length=20)
     payment_method: Optional[str] = "UPI"
     notes: Optional[str] = ""
@@ -62,7 +65,7 @@ class TransactionUpdateRequest(BaseModel):
 
 
 class BulkTransactionRequest(BaseModel):
-    transactions: List[TransactionCreateRequest] = Field(..., min_length=1, max_length=500)
+    transactions: List[TransactionCreateRequest] = Field(..., min_length=1, max_length=5000)
 
 
 class BudgetCategoryItem(BaseModel):
@@ -76,6 +79,15 @@ class BudgetCreateRequest(BaseModel):
     planned_income: Optional[float] = Field(default=0.0, ge=0)
     total_limit: float = Field(..., ge=0)
     categories: List[BudgetCategoryItem] = Field(default_factory=list)
+
+
+class StatementImportRequest(BaseModel):
+    transactions: List[TransactionCreateRequest] = Field(..., min_length=1, max_length=5000)
+    replace_existing: bool = Field(default=False)
+    clear_sample_data: bool = Field(default=True)
+    create_budget: bool = Field(default=True)
+    budget: Optional[BudgetCreateRequest] = None
+    update_income_baseline: bool = Field(default=True)
 
 
 class BudgetUpdateRequest(BaseModel):
@@ -150,7 +162,7 @@ async def upsert_profile(
 @router.get("/transactions")
 async def list_transactions(
     page: int = Query(default=1, ge=1),
-    per_page: int = Query(default=20, ge=1, le=200),
+    per_page: int = Query(default=20, ge=1, le=1000),
     type: Optional[str] = None,
     category: Optional[str] = None,
     start_date: Optional[str] = None,
@@ -180,6 +192,11 @@ async def list_transactions(
         txs.sort(key=lambda t: (t["date"], t["created_at"]), reverse=reverse)
 
     total = len(txs)
+    period_summary = compute_period_summary(txs)
+    cat_breakdown = compute_category_breakdown(txs)
+    income_count = sum(1 for t in txs if t["type"] == "income")
+    expense_count = sum(1 for t in txs if t["type"] == "expense")
+
     start_idx = (page - 1) * per_page
     paged = txs[start_idx : start_idx + per_page]
     total_pages = (total + per_page - 1) // per_page if total else 0
@@ -189,6 +206,15 @@ async def list_transactions(
         "page": page,
         "per_page": per_page,
         "total_pages": total_pages,
+        "summary": {
+            "total_income": period_summary["income"],
+            "total_expenses": period_summary["expenses"],
+            "net_balance": period_summary["net_cash_flow"],
+            "savings_rate": period_summary["savings_rate"],
+            "income_count": income_count,
+            "expense_count": expense_count,
+            "category_breakdown": cat_breakdown["categories"],
+        },
     }
 
 
@@ -227,8 +253,153 @@ async def bulk_create_transactions(
     auth: Dict[str, str] = Depends(require_current_user),
 ):
     da = UserDataAccess(user_id=auth["user_id"])
-    created = [da.create_transaction(item.model_dump()) for item in request.transactions]
+    created = da.bulk_create_transactions([item.model_dump() for item in request.transactions])
     return {"data": created, "count": len(created)}
+
+
+@router.post("/transactions/parse-statement")
+async def parse_statement_upload(
+    file: UploadFile = File(...),
+    password: Optional[str] = Form(default=None),
+    auth: Dict[str, str] = Depends(require_current_user),
+):
+    """Parse an uploaded Google Pay / UPI / Bank statement PDF (or CSV) and return
+    exact calculated totals, category breakdown, monthly trend, and a recommended monthly budget.
+    """
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Statement file exceeds the 25 MB upload limit.")
+
+    da = UserDataAccess(user_id=auth["user_id"])
+    corrections = da.get_category_corrections()
+    try:
+        analysis = parse_statement_file(
+            file_bytes=raw_bytes,
+            filename=file.filename or "statement.pdf",
+            password=password,
+            user_corrections=corrections,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Failed to parse statement: {exc}") from exc
+
+    return analysis
+
+
+def _extract_upi_id(notes: str) -> str:
+    import re as _re
+    m = _re.search(r"UPI\s*ID\s*:\s*([A-Za-z0-9]+)", notes or "", _re.IGNORECASE)
+    return m.group(1).strip().lower() if m else ""
+
+
+def _tx_dedup_key(tx: Dict[str, Any]) -> str:
+    upi_id = _extract_upi_id(str(tx.get("notes") or ""))
+    if upi_id:
+        return f"upi:{upi_id}"
+    return (
+        f"sig:{str(tx.get('date') or '')}|"
+        f"{str(tx.get('type') or '').lower()}|"
+        f"{round(float(tx.get('amount') or 0.0), 2):.2f}|"
+        f"{str(tx.get('description') or '').strip().lower()}"
+    )
+
+
+@router.delete("/transactions/reset")
+async def reset_transactions(
+    clear_budgets: bool = Query(default=True),
+    auth: Dict[str, str] = Depends(require_current_user),
+):
+    """Clear all transactions (and optionally budgets) for the authenticated user so they can start fresh."""
+    da = UserDataAccess(user_id=auth["user_id"])
+    removed = da.delete_all_transactions(clear_budgets=clear_budgets)
+    return {"reset": True, **removed}
+
+
+@router.post("/transactions/import-statement")
+async def import_statement_transactions(
+    request: StatementImportRequest,
+    auth: Dict[str, str] = Depends(require_current_user),
+):
+    """Persist parsed statement transactions with safe replace or duplicate skipping, and save the calculated budget."""
+    da = UserDataAccess(user_id=auth["user_id"])
+
+    existing_removed = 0
+    sample_removed = 0
+    if request.replace_existing:
+        removed = da.delete_all_transactions(clear_budgets=request.create_budget)
+        existing_removed = int(removed.get("transactions_removed") or 0)
+    elif request.clear_sample_data and da.count_sample_transactions() > 0:
+        removed = da.delete_sample_data()
+        sample_removed = int(removed.get("transactions_removed") or 0)
+
+    # Deduplicate against remaining existing ledger entries so re-uploading never double-counts
+    existing_keys = set()
+    if not request.replace_existing:
+        for ex in da.get_transactions(limit=5000):
+            existing_keys.add(_tx_dedup_key(ex))
+
+    tx_dicts = []
+    duplicates_skipped = 0
+    for item in request.transactions:
+        d = item.model_dump()
+        key = _tx_dedup_key(d)
+        if key in existing_keys:
+            duplicates_skipped += 1
+            continue
+        # Only add UPI ID keys into batch dedup set (two legitimate same-day same-amount non-UPI rows are allowed)
+        if key.startswith("upi:"):
+            existing_keys.add(key)
+        tx_dicts.append(d)
+
+    created = da.bulk_create_transactions(tx_dicts)
+
+    created_budgets = []
+    if request.create_budget and request.budget and request.budget.categories:
+        budget_payload = request.budget.model_dump()
+        primary_budget = da.create_or_upsert_budget(budget_payload)
+        created_budgets.append(primary_budget)
+
+        # Also mirror to the current calendar month if different and not yet configured,
+        # so Dashboard and BudgetsPage immediately display the calculated monthly budget.
+        cur_month = date.today().strftime("%Y-%m")
+        if budget_payload["month"] != cur_month:
+            existing_months = {b.get("month") for b in da.get_budgets()}
+            if cur_month not in existing_months:
+                cur_label = date.today().strftime("%b %Y")
+                mirror_payload = {
+                    **budget_payload,
+                    "month": cur_month,
+                    "name": f"Statement Budget - {cur_label}",
+                }
+                created_budgets.append(da.create_or_upsert_budget(mirror_payload))
+
+    if request.update_income_baseline and request.budget and (request.budget.planned_income or 0) > 0:
+        profile = da.get_profile() or {}
+        if float(profile.get("monthly_income") or 0.0) <= 0:
+            da.update_profile({"monthly_income": float(request.budget.planned_income)})
+
+    # Compute summary over the active ledger after import so numbers match what the user sees
+    all_after = da.get_transactions(limit=5000)
+    summary = compute_period_summary(all_after)
+    dates = sorted(t["date"] for t in all_after if t.get("date"))
+    return {
+        "imported_count": len(created),
+        "duplicates_skipped": duplicates_skipped,
+        "existing_removed": existing_removed,
+        "sample_removed": sample_removed,
+        "start_date": dates[0] if dates else None,
+        "end_date": dates[-1] if dates else None,
+        "summary": {
+            "total_income": summary["income"],
+            "total_expenses": summary["expenses"],
+            "net_balance": summary["net_cash_flow"],
+            "savings_rate": summary["savings_rate"],
+        },
+        "budget": created_budgets[0] if created_budgets else None,
+    }
 
 
 @router.put("/transactions/{transaction_id}")
@@ -429,19 +600,59 @@ async def get_dashboard(
         for idx, c in enumerate(bd["categories"])
     ]
 
-    monthly = compute_monthly_aggregates(all_txs)
+    monthly = compute_monthly_aggregates(period_txs)
     income_vs_expenses = []
     savings_trend = []
-    for row in monthly:
+    granularity = "monthly"
+
+    if len(monthly) == 1 and period_txs:
+        # Single-month period (e.g. a 1-month GPay statement): break down cleanly into weeks
+        # so the Income vs Expenses bar graph has rich weekly bars instead of a single dot.
+        granularity = "weekly"
+        month_ym = monthly[0]["month"]
         try:
-            dt = datetime.strptime(row["month"] + "-01", "%Y-%m-%d")
-            label = dt.strftime("%b")
+            month_short = datetime.strptime(month_ym + "-01", "%Y-%m-%d").strftime("%b")
         except Exception:
-            label = row["month"]
-        income_vs_expenses.append(
-            {"month": label, "income": row["income"], "expenses": row["expenses"]}
-        )
-        savings_trend.append({"month": label, "savings": row["net_savings"]})
+            month_short = month_ym
+
+        week_buckets = {
+            1: {"label": f"{month_short} 1–7", "income": 0.0, "expenses": 0.0},
+            2: {"label": f"{month_short} 8–14", "income": 0.0, "expenses": 0.0},
+            3: {"label": f"{month_short} 15–21", "income": 0.0, "expenses": 0.0},
+            4: {"label": f"{month_short} 22–31", "income": 0.0, "expenses": 0.0},
+        }
+        for tx in period_txs:
+            try:
+                day = int(str(tx.get("date") or "")[8:10])
+            except Exception:
+                day = 1
+            wk = 1 if day <= 7 else 2 if day <= 14 else 3 if day <= 21 else 4
+            amt = float(tx.get("amount") or 0.0)
+            if str(tx.get("type") or "").lower() == "income":
+                week_buckets[wk]["income"] += amt
+            elif str(tx.get("type") or "").lower() == "expense":
+                week_buckets[wk]["expenses"] += amt
+
+        for wk in (1, 2, 3, 4):
+            inc = round(week_buckets[wk]["income"], 2)
+            exp = round(week_buckets[wk]["expenses"], 2)
+            income_vs_expenses.append(
+                {"month": week_buckets[wk]["label"], "income": inc, "expenses": exp}
+            )
+            savings_trend.append(
+                {"month": week_buckets[wk]["label"], "savings": round(inc - exp, 2)}
+            )
+    else:
+        for row in monthly:
+            try:
+                dt = datetime.strptime(row["month"] + "-01", "%Y-%m-%d")
+                label = dt.strftime("%b %Y") if len(monthly) > 6 else dt.strftime("%b")
+            except Exception:
+                label = row["month"]
+            income_vs_expenses.append(
+                {"month": label, "income": row["income"], "expenses": row["expenses"]}
+            )
+            savings_trend.append({"month": label, "savings": row["net_savings"]})
 
     active_budget = next((b for b in budgets if b["month"] == cur_month), budgets[0] if budgets else None)
     total_budget_allocated = active_budget["total_limit"] if active_budget else 0.0
@@ -466,7 +677,7 @@ async def get_dashboard(
                 }
             )
 
-    recent_txs = sorted(all_txs, key=lambda t: (t["date"], t["created_at"]), reverse=True)[:6]
+    recent_txs = sorted(period_txs, key=lambda t: (t["date"], t["created_at"]), reverse=True)[:6]
 
     insights = []
     if summary["income"] > 0 and summary["expenses"] > 0:
@@ -489,6 +700,8 @@ async def get_dashboard(
 
     planned_income = float(profile.get("monthly_income") or 0.0)
     has_data = bool(all_txs or budgets or goals or planned_income > 0)
+    all_summary = compute_period_summary(all_txs)
+    all_dates = sorted(t["date"] for t in all_txs if t.get("date"))
 
     return {
         "planned_monthly_income": planned_income,
@@ -501,9 +714,20 @@ async def get_dashboard(
         "total_budget_allocated": total_budget_allocated,
         "budget_utilization": round(budget_utilization, 2),
         "has_data": has_data,
+        "period_transaction_count": len(period_txs),
+        "total_transaction_count": len(all_txs),
+        "all_time_summary": {
+            "total_income": all_summary["income"],
+            "total_expenses": all_summary["expenses"],
+            "net_cash_flow": all_summary["net_cash_flow"],
+            "transaction_count": len(all_txs),
+            "earliest_date": all_dates[0] if all_dates else None,
+            "latest_date": all_dates[-1] if all_dates else None,
+        },
         "recent_transactions": recent_txs,
         "spending_by_category": spending_by_category,
         "income_vs_expenses": income_vs_expenses,
+        "income_vs_expenses_granularity": granularity,
         "savings_trend": savings_trend,
         "category_budgets": category_budgets,
         "active_goals": goals,

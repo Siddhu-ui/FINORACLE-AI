@@ -68,8 +68,92 @@ export interface TransactionFormData {
   amount: number;
   category: string;
   description: string;
+  title?: string;
+  merchant?: string;
+  predicted_category?: string;
+  confidence?: number;
   date: string;
   payment_method?: string;
+  notes?: string;
+}
+
+export interface StatementCategoryBreakdownItem {
+  category: string;
+  total_spent: number;
+  avg_monthly_spent: number;
+  percentage: number;
+  transaction_count: number;
+}
+
+export interface StatementMonthlyBreakdownItem {
+  month: string;
+  income: number;
+  expenses: number;
+  net: number;
+  transaction_count: number;
+}
+
+export interface StatementBudgetCategory {
+  category: string;
+  avg_monthly_spent: number;
+  total_spent: number;
+  limit_amount: number;
+  share_percent: number;
+}
+
+export interface StatementRecommendedBudget {
+  name: string;
+  month: string;
+  planned_income: number;
+  total_limit: number;
+  avg_monthly_expenses: number;
+  projected_monthly_savings: number;
+  potential_monthly_reduction: number;
+  categories: StatementBudgetCategory[];
+}
+
+export interface StatementParseResult {
+  source_format: string;
+  statement_period: string;
+  start_date: string;
+  end_date: string;
+  months_covered: number;
+  distinct_months: string[];
+  summary: {
+    total_income: number;
+    total_expenses: number;
+    net_balance: number;
+    savings_rate: number;
+    avg_monthly_income: number;
+    avg_monthly_expenses: number;
+    transaction_count: number;
+    income_count: number;
+    expense_count: number;
+    self_transfers_skipped: number;
+    self_transfers_total: number;
+    reported_sent: number | null;
+    reported_received: number | null;
+  };
+  category_breakdown: StatementCategoryBreakdownItem[];
+  monthly_breakdown: StatementMonthlyBreakdownItem[];
+  recommended_budget: StatementRecommendedBudget;
+  transactions: TransactionFormData[];
+}
+
+export interface StatementImportResponse {
+  imported_count: number;
+  duplicates_skipped?: number;
+  existing_removed?: number;
+  sample_removed: number;
+  start_date: string | null;
+  end_date: string | null;
+  summary: {
+    total_income: number;
+    total_expenses: number;
+    net_balance: number;
+    savings_rate: number;
+  };
+  budget: Budget | null;
 }
 
 export const INCOME_CATEGORIES = [
@@ -300,6 +384,16 @@ export interface DashboardData {
   total_budget_allocated: number;
   budget_utilization: number;
   has_data: boolean;
+  period_transaction_count?: number;
+  total_transaction_count?: number;
+  all_time_summary?: {
+    total_income: number;
+    total_expenses: number;
+    net_cash_flow: number;
+    transaction_count: number;
+    earliest_date: string | null;
+    latest_date: string | null;
+  };
   recent_transactions: Transaction[];
   spending_by_category: {
     category: string;
@@ -312,6 +406,7 @@ export interface DashboardData {
     income: number;
     expenses: number;
   }[];
+  income_vs_expenses_granularity?: 'weekly' | 'monthly';
   savings_trend: {
     month: string;
     savings: number;
@@ -357,12 +452,28 @@ export interface ApiError {
   status: number;
 }
 
+export interface TransactionLedgerSummary {
+  total_income: number;
+  total_expenses: number;
+  net_balance: number;
+  savings_rate: number;
+  income_count: number;
+  expense_count: number;
+  category_breakdown: {
+    category: string;
+    amount: number;
+    percentage: number;
+    transaction_count: number;
+  }[];
+}
+
 export interface PaginatedResponse<T> {
   data: T[];
   total: number;
   page: number;
   per_page: number;
   total_pages: number;
+  summary?: TransactionLedgerSummary;
 }
 
 // ---- Filters ----

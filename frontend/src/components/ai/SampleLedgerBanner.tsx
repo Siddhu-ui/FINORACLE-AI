@@ -1,19 +1,26 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Database, Loader2, Trash2 } from 'lucide-react';
+import { Database, FileText, Loader2, Trash2 } from 'lucide-react';
 import { sampleDataService, type SampleDataStatus } from '@/services/api';
 
 interface SampleLedgerBannerProps {
   /** Called after sample data is loaded or cleared so the host page can refetch. */
   onChanged?: () => void;
+  /** Opens the Statement PDF import modal so users can calculate their own real statement. */
+  onUploadStatement?: () => void;
   className?: string;
 }
 
 /**
- * Empty-state banner (0 transactions) with a one-click, clearly-tagged sample Indian ledger loader,
- * plus a "Sample data active" notice with a Clear button whenever sample rows exist.
+ * Empty-state banner (0 transactions) prompting the user to upload their Statement PDF
+ * (with an optional clearly-tagged sample Indian ledger loader), plus a "Sample data active"
+ * notice with quick Upload Statement PDF and Clear buttons whenever sample rows exist.
  * Sample rows are flagged in SQLite (`is_sample = 1`) and never mixed with real data silently.
  */
-export function SampleLedgerBanner({ onChanged, className = '' }: SampleLedgerBannerProps) {
+export function SampleLedgerBanner({
+  onChanged,
+  onUploadStatement,
+  className = '',
+}: SampleLedgerBannerProps) {
   const [status, setStatus] = useState<SampleDataStatus | null>(null);
   const [busy, setBusy] = useState<'load' | 'clear' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,27 +61,40 @@ export function SampleLedgerBanner({ onChanged, className = '' }: SampleLedgerBa
       >
         <div className="flex items-start gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
-            <Database className="w-5 h-5" />
+            <FileText className="w-5 h-5" />
           </div>
           <div className="min-w-0">
-            <p className="text-sm font-bold text-text-primary">No transactions yet — try the AI with a sample ledger</p>
+            <p className="text-sm font-bold text-text-primary">
+              Upload your Google Pay / Bank Statement PDF to calculate expenses & budget
+            </p>
             <p className="text-xs text-text-secondary mt-0.5 max-w-2xl">
-              Load 3 months of realistic Indian transactions (UPI, rent, SIP, Swiggy/Zomato, utilities) to see ML
-              classification, expense forecasting, unusual-spending detection and insights instantly. Sample rows are
-              clearly tagged and removable in one click.
+              Import your statement PDF to automatically extract all inflows & outflows, view your full
+              expense dashboard, and generate a monthly budget—or try with clearly-tagged sample data.
             </p>
             {error && <p className="text-xs text-negative mt-1">{error}</p>}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => run('load')}
-          disabled={busy !== null}
-          className="btn-primary text-xs flex items-center justify-center gap-2 py-2.5 px-4 shrink-0"
-        >
-          {busy === 'load' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Database className="w-4 h-4" />}
-          <span>Load Sample Indian Transactions (3 Months)</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onUploadStatement && (
+            <button
+              type="button"
+              onClick={onUploadStatement}
+              className="btn-primary text-xs flex items-center justify-center gap-2 py-2.5 px-4"
+            >
+              <FileText className="w-4 h-4" />
+              <span>Import Statement PDF</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => run('load')}
+            disabled={busy !== null}
+            className={`${onUploadStatement ? 'btn-secondary' : 'btn-primary'} text-xs flex items-center justify-center gap-2 py-2.5 px-4`}
+          >
+            {busy === 'load' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Database className="w-4 h-4" />}
+            <span>Load Sample Data</span>
+          </button>
+        </div>
       </div>
     );
   }
@@ -85,16 +105,26 @@ export function SampleLedgerBanner({ onChanged, className = '' }: SampleLedgerBa
         className={`rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${className}`}
       >
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-100 border border-amber-200 text-[10px] font-bold uppercase tracking-wide text-amber-800">
+          <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-100 border border-amber-200 text-[10px] font-bold uppercase tracking-wide text-amber-800 shrink-0">
             Sample data
           </span>
           <p className="text-xs text-text-primary">
-            {status.sample_count} demo transaction(s) are loaded for demonstration. Insights shown include this sample
-            ledger{status.real_count > 0 ? ' and your real entries' : ''}.
+            {status.sample_count} demo transaction(s) are loaded. Upload your own Statement PDF to replace
+            demo figures and calculate your real expenses & budget.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {error && <span className="text-xs text-negative">{error}</span>}
+          {onUploadStatement && (
+            <button
+              type="button"
+              onClick={onUploadStatement}
+              className="btn-primary text-xs flex items-center gap-1.5 py-1.5 px-3"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Upload Statement PDF</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => run('clear')}

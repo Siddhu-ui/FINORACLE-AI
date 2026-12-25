@@ -12,6 +12,8 @@ import type {
   GoalFormData,
   PaginatedResponse,
   Scenario,
+  StatementImportResponse,
+  StatementParseResult,
   Transaction,
   TransactionFormData,
   UserProfile,
@@ -75,10 +77,12 @@ export async function apiRequest<T>(
   };
 
   const token = getAuthToken();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  } else if (requireAuth) {
-    throw new Error('Please sign in to access FinOracle AI.');
+  if (requireAuth) {
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    } else {
+      throw new Error('Please sign in to access FinOracle AI.');
+    }
   }
 
   let response: Response;
@@ -95,11 +99,30 @@ export async function apiRequest<T>(
 
   if (!response.ok) {
     let detail = `Request failed (${response.status})`;
+    let parsedJson = false;
     try {
       const errBody = await response.json();
-      detail = errBody.detail || errBody.message || detail;
+      parsedJson = true;
+      if (typeof errBody?.detail === 'string' && errBody.detail.trim()) {
+        detail = errBody.detail;
+      } else if (Array.isArray(errBody?.detail) && errBody.detail.length > 0) {
+        detail = errBody.detail
+          .map((item: { loc?: unknown[]; msg?: string }) => {
+            const field = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : '';
+            return field ? `${String(field)}: ${item.msg || 'Invalid value'}` : item.msg || 'Invalid input';
+          })
+          .join('; ');
+      } else if (typeof errBody?.message === 'string' && errBody.message.trim()) {
+        detail = errBody.message;
+      }
     } catch {
-      // keep status text
+      if (response.status >= 500) {
+        detail =
+          'Unable to reach the FinOracle AI backend on port 8000. Ensure FastAPI is running (`uvicorn backend.main:app --port 8000`).';
+      }
+    }
+    if (!parsedJson && response.status === 502) {
+      detail = 'Unable to reach the FinOracle AI backend on port 8000. Ensure FastAPI is running.';
     }
     if (response.status === 401 && requireAuth) {
       clearAuthToken();
@@ -230,6 +253,70 @@ export const transactionService = {
       body: JSON.stringify({ transactions }),
     });
     return res.data;
+  },
+
+  async parseStatement(file: File, password?: string): Promise<StatementParseResult> {
+    const token = getAuthToken();
+    if (!token) {
+      throw new Error('Please sign in to upload a transaction statement.');
+    }
+    const formData = new FormData();
+    formData.append('file', file);
+    if (password && password.trim()) {
+      formData.append('password', password.trim());
+    }
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}/transactions/parse-statement`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        body: formData,
+      });
+    } catch {
+      throw new Error(
+        `Unable to reach the FinOracle AI backend at ${API_BASE}. Ensure FastAPI is running on port 8000.`
+      );
+    }
+    if (!response.ok) {
+      let detail = `Statement parsing failed (${response.status})`;
+      try {
+        const errBody = await response.json();
+        if (typeof errBody?.detail === 'string' && errBody.detail.trim()) {
+          detail = errBody.detail;
+        }
+      } catch {
+        // keep default message
+      }
+      throw new Error(detail);
+    }
+    return response.json() as Promise<StatementParseResult>;
+  },
+
+  async importStatement(payload: {
+    transactions: TransactionFormData[];
+    replace_existing?: boolean;
+    clear_sample_data?: boolean;
+    create_budget?: boolean;
+    budget?: BudgetFormData | null;
+    update_income_baseline?: boolean;
+  }): Promise<StatementImportResponse> {
+    return apiRequest<StatementImportResponse>('/transactions/import-statement', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async resetAll(clearBudgets = true): Promise<{
+    reset: boolean;
+    transactions_removed: number;
+    corrections_removed: number;
+    budgets_removed: number;
+  }> {
+    return apiRequest(`/transactions/reset?clear_budgets=${clearBudgets ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    });
   },
 
   async getSummary(startDate: string, endDate: string) {

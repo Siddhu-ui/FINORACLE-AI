@@ -11,54 +11,102 @@ import {
   Activity,
   MessageSquareText,
   FlaskConical,
+  FileText,
+  Info,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { dashboardService, profileService } from '@/services/api';
 import { StatCardSkeleton } from '@/components/ui';
 import { SampleLedgerBanner } from '@/components/ai/SampleLedgerBanner';
 import { FinanceBentoGrid } from '@/components/dashboard/FinanceBentoGrid';
-import type { DashboardData, UserProfile } from '@/types';
+import type {
+  DashboardData,
+  StatementImportResponse,
+  StatementParseResult,
+  UserProfile,
+} from '@/types';
 import { useNavigate } from 'react-router-dom';
 import { AddTransactionModal } from '@/components/modals/AddTransactionModal';
 import { IncomeSetupModal } from '@/components/modals/IncomeSetupModal';
+import { StatementImportModal } from '@/components/modals/StatementImportModal';
+import { formatCurrency } from '@/utils';
 
-type PeriodFilter = 'this_month' | 'last_month' | 'last_3_months' | 'all_time';
+type PeriodFilter = 'all_time' | 'this_month' | 'last_month' | 'last_3_months';
+
+const PERIOD_STORAGE_KEY = 'finoracle_dashboard_period';
+
+/** Format a local Date as YYYY-MM-DD without UTC timezone shift (fixes IST off-by-one-day bug). */
+function toLocalISODate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getInitialPeriod(): PeriodFilter {
+  try {
+    const saved = localStorage.getItem(PERIOD_STORAGE_KEY);
+    if (saved === 'all_time' || saved === 'this_month' || saved === 'last_month' || saved === 'last_3_months') {
+      return saved;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return 'all_time';
+}
 
 export default function DashboardPage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
-  const [period, setPeriod] = useState<PeriodFilter>('this_month');
+  const [period, setPeriodState] = useState<PeriodFilter>(getInitialPeriod);
 
   // Modals
   const [isAddTxnOpen, setIsAddTxnOpen] = useState(false);
   const [isIncomeModalOpen, setIsIncomeModalOpen] = useState(false);
+  const [isStatementModalOpen, setIsStatementModalOpen] = useState(false);
+  const [bannerRefreshKey, setBannerRefreshKey] = useState(0);
+  const [importedNotice, setImportedNotice] = useState<{
+    result: StatementImportResponse;
+    periodText: string;
+  } | null>(null);
+
+  const setPeriod = useCallback((next: PeriodFilter) => {
+    setPeriodState(next);
+    try {
+      localStorage.setItem(PERIOD_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const { user } = useAuth();
   const navigate = useNavigate();
   const reduceMotion = useReducedMotion();
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (overridePeriod?: PeriodFilter) => {
+    const activePeriod = overridePeriod ?? period;
     setLoading(true);
     try {
       const now = new Date();
-      let start: string | undefined;
-      let end: string | undefined = now.toISOString().split('T')[0];
+      let start: string;
+      let end: string = toLocalISODate(now);
 
-      if (period === 'this_month') {
+      if (activePeriod === 'this_month') {
         const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-        start = monthStart.toISOString().split('T')[0];
-      } else if (period === 'last_month') {
+        start = toLocalISODate(monthStart);
+      } else if (activePeriod === 'last_month') {
         const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
         const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0);
-        start = lastMonthStart.toISOString().split('T')[0];
-        end = lastMonthEnd.toISOString().split('T')[0];
-      } else if (period === 'last_3_months') {
+        start = toLocalISODate(lastMonthStart);
+        end = toLocalISODate(lastMonthEnd);
+      } else if (activePeriod === 'last_3_months') {
         const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 2, 1);
-        start = threeMonthsAgo.toISOString().split('T')[0];
+        start = toLocalISODate(threeMonthsAgo);
       } else {
-        // all_time
+        // all_time — matches the full verified Transactions Ledger 1:1
         start = '2000-01-01';
+        end = '2099-12-31';
       }
 
       const [dashResult, profResult] = await Promise.all([
@@ -79,6 +127,13 @@ export default function DashboardPage() {
     loadData();
   }, [loadData]);
 
+  function handleStatementImported(result: StatementImportResponse, parsed: StatementParseResult) {
+    setImportedNotice({ result, periodText: parsed.statement_period });
+    setBannerRefreshKey((k) => k + 1);
+    setPeriod('all_time');
+    void loadData('all_time');
+  }
+
   // Greeting helper
   const hour = new Date().getHours();
   const timeGreeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
@@ -90,6 +145,8 @@ export default function DashboardPage() {
   });
 
   const hasAnyFinancialActivity = data?.has_data ?? false;
+  const periodHasNoTxButLedgerHasSome =
+    (data?.period_transaction_count ?? 0) === 0 && (data?.total_transaction_count ?? 0) > 0;
 
   return (
     <div className="space-y-6 min-w-0 w-full">
@@ -121,10 +178,10 @@ export default function DashboardPage() {
           <div className="flex items-center bg-card border border-card-border rounded-xl p-1 text-xs">
             {(
               [
+                { id: 'all_time', label: 'All' },
                 { id: 'this_month', label: 'This Month' },
                 { id: 'last_month', label: 'Last Month' },
                 { id: 'last_3_months', label: '3M' },
-                { id: 'all_time', label: 'All' },
               ] as const
             ).map((tab) => (
               <button
@@ -143,6 +200,15 @@ export default function DashboardPage() {
 
           {/* Action buttons */}
           <button
+            type="button"
+            onClick={() => setIsStatementModalOpen(true)}
+            className="btn-primary text-xs flex items-center gap-1.5 py-2 px-3.5 shadow-sm"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Import Statement PDF</span>
+          </button>
+
+          <button
             onClick={() => setIsIncomeModalOpen(true)}
             className="btn-secondary text-xs flex items-center gap-1.5 py-2 px-3"
             title="Configure monthly baseline income"
@@ -153,7 +219,7 @@ export default function DashboardPage() {
 
           <button
             onClick={() => setIsAddTxnOpen(true)}
-            className="btn-primary text-xs flex items-center gap-1.5 py-2 px-3.5 shadow-sm"
+            className="btn-secondary text-xs flex items-center gap-1.5 py-2 px-3"
           >
             <Plus className="w-4 h-4" />
             <span>Add Transaction</span>
@@ -204,7 +270,92 @@ export default function DashboardPage() {
         ))}
       </div>
 
-      <SampleLedgerBanner onChanged={() => loadData()} />
+      <SampleLedgerBanner
+        key={bannerRefreshKey}
+        onUploadStatement={() => setIsStatementModalOpen(true)}
+        onChanged={() => loadData()}
+      />
+
+      {/* Imported Statement Confirmation Banner */}
+      {importedNotice && (
+        <div className="rounded-2xl border border-positive/30 bg-positive/[0.06] px-4 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <CheckCircle2 className="w-5 h-5 text-positive shrink-0 mt-0.5" />
+            <div className="text-xs">
+              <p className="font-bold text-text-primary">
+                Statement PDF Loaded Into Your Dashboard ({importedNotice.periodText})
+              </p>
+              <p className="text-text-secondary mt-0.5">
+                Calculated <strong>{importedNotice.result.imported_count}</strong> transactions · Received:{' '}
+                <strong className="text-positive">
+                  {formatCurrency(importedNotice.result.summary.total_income)}
+                </strong>{' '}
+                · Expenses:{' '}
+                <strong className="text-negative">
+                  {formatCurrency(importedNotice.result.summary.total_expenses)}
+                </strong>{' '}
+                · Net:{' '}
+                <strong
+                  className={
+                    importedNotice.result.summary.net_balance >= 0 ? 'text-positive' : 'text-negative'
+                  }
+                >
+                  {importedNotice.result.summary.net_balance >= 0 ? '+' : ''}
+                  {formatCurrency(importedNotice.result.summary.net_balance)}
+                </strong>
+                {importedNotice.result.budget && (
+                  <>
+                    {' '}
+                    · Budget:{' '}
+                    <strong className="text-primary">
+                      {formatCurrency(importedNotice.result.budget.total_limit)}/mo
+                    </strong>
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigate('/transactions')}
+              className="btn-secondary text-xs py-1.5 px-3"
+            >
+              View Ledger
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/budgets')}
+              className="btn-primary text-xs py-1.5 px-3"
+            >
+              View Budget
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Helpful notice when selected period filter has 0 txns but ledger has records in other months */}
+      {!loading && periodHasNoTxButLedgerHasSome && data?.all_time_summary && (
+        <div className="rounded-xl border border-primary/25 bg-primary/[0.05] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-text-primary">
+            <Info className="w-4 h-4 text-primary shrink-0" />
+            <span>
+              No transactions in this period. Your ledger has{' '}
+              <strong>{data.all_time_summary.transaction_count}</strong> transactions from{' '}
+              <strong>{data.all_time_summary.earliest_date}</strong> to{' '}
+              <strong>{data.all_time_summary.latest_date}</strong> (Total Expenses:{' '}
+              <strong>{formatCurrency(data.all_time_summary.total_expenses)}</strong>).
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPeriod('all_time')}
+            className="btn-primary text-xs py-1.5 px-3 shrink-0"
+          >
+            Show All Statement Data
+          </button>
+        </div>
+      )}
 
       {/* 2. Loading State */}
       {loading ? (
@@ -220,7 +371,7 @@ export default function DashboardPage() {
           </div>
         </div>
       ) : !hasAnyFinancialActivity ? (
-        /* 3. Empty State (Zero Fabricated Data) */
+        /* 3. Empty State (Statement PDF Upload First — Zero Fabricated Data) */
         <motion.div
           initial={reduceMotion ? false : { opacity: 0, y: 15 }}
           animate={{ opacity: 1, y: 0 }}
@@ -228,20 +379,29 @@ export default function DashboardPage() {
         >
           <div className="bg-gradient-to-b from-card to-background-secondary border border-card-border rounded-2xl p-6 sm:p-10 text-center relative overflow-hidden">
             <div className="w-16 h-16 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center mx-auto mb-4 text-primary">
-              <Sparkles className="w-8 h-8" />
+              <FileText className="w-8 h-8" />
             </div>
             <h2 className="text-xl sm:text-2xl font-bold text-text-primary mb-2">
-              Welcome to FinOracle AI
+              Upload Your Statement PDF to Build Your Dashboard
             </h2>
             <p className="text-sm text-text-secondary max-w-lg mx-auto mb-8 leading-relaxed">
-              Your financial dashboard is completely clean. FinOracle AI uses only your verified figures—no
-              hardcoded assumptions, fake balances, or simulated salaries.
+              Import your Google Pay or bank transaction statement PDF to automatically calculate your
+              real income, total expenses, category spending breakdown, and personalized monthly budget—zero
+              hardcoded sample figures.
             </p>
 
             <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
               <button
-                onClick={() => setIsIncomeModalOpen(true)}
+                type="button"
+                onClick={() => setIsStatementModalOpen(true)}
                 className="w-full sm:w-auto btn-primary flex items-center justify-center gap-2 py-3 px-6 text-sm"
+              >
+                <FileText className="w-4 h-4" />
+                <span>Upload Statement PDF</span>
+              </button>
+              <button
+                onClick={() => setIsIncomeModalOpen(true)}
+                className="w-full sm:w-auto btn-secondary flex items-center justify-center gap-2 py-3 px-6 text-sm"
               >
                 <Wallet className="w-4 h-4" />
                 <span>Configure Monthly Income</span>
@@ -260,30 +420,30 @@ export default function DashboardPage() {
               <div className="p-4 rounded-xl bg-card/60 border border-card-border/40">
                 <div className="text-xs font-semibold text-text-primary mb-1 flex items-center gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-positive" />
-                  <span>Real Cash Flow Precision</span>
+                  <span>Instant Statement PDF Calculation</span>
                 </div>
                 <p className="text-xs text-text-muted leading-relaxed">
-                  Track actual inflows and outflows down to the penny. Net savings are calculated with zero fabrication.
+                  Upload Google Pay or bank PDFs to calculate exact Sent, Received, and Net Balance while excluding self-transfers.
                 </p>
               </div>
 
               <div className="p-4 rounded-xl bg-card/60 border border-card-border/40">
                 <div className="text-xs font-semibold text-text-primary mb-1 flex items-center gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-positive" />
-                  <span>Disciplined Category Budgets</span>
+                  <span>Auto-Generated Monthly Budget</span>
                 </div>
                 <p className="text-xs text-text-muted leading-relaxed">
-                  Set realistic category limits and monitor your spending trajectory before overspending occurs.
+                  Automatically categorizes your expenses and builds realistic monthly category limits you can track live.
                 </p>
               </div>
 
               <div className="p-4 rounded-xl bg-card/60 border border-card-border/40">
                 <div className="text-xs font-semibold text-text-primary mb-1 flex items-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-positive" />
-                  <span>AI Scenario Projections</span>
+                  <Sparkles className="w-3.5 h-3.5 text-primary" />
+                  <span>AI Scenario & Forecast Engine</span>
                 </div>
                 <p className="text-xs text-text-muted leading-relaxed">
-                  Simulate job switches, loan prepayments, and inflation impacts using your actual financial baseline.
+                  Forecast future expenses, flag anomalies, and simulate financial decisions from your real statement baseline.
                 </p>
               </div>
             </div>
@@ -293,7 +453,15 @@ export default function DashboardPage() {
         <>
           <FinanceBentoGrid
             data={data!}
-            periodLabel={period === 'this_month' ? 'this month' : period === 'last_month' ? 'last month' : period === 'last_3_months' ? 'last three months' : 'all time'}
+            periodLabel={
+              period === 'this_month'
+                ? 'this month'
+                : period === 'last_month'
+                  ? 'last month'
+                  : period === 'last_3_months'
+                    ? 'last three months'
+                    : 'all time'
+            }
             onAddTransaction={() => setIsAddTxnOpen(true)}
             onOpenTransactions={() => navigate('/transactions')}
             onOpenBudgets={() => navigate('/budgets')}
@@ -302,6 +470,14 @@ export default function DashboardPage() {
           />
         </>
       )}
+
+      {/* Statement PDF Import Modal */}
+      <StatementImportModal
+        isOpen={isStatementModalOpen}
+        onClose={() => setIsStatementModalOpen(false)}
+        onImported={handleStatementImported}
+      />
+
       {/* Income Setup Modal */}
       <IncomeSetupModal
         isOpen={isIncomeModalOpen}

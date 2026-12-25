@@ -1,38 +1,49 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { motion } from 'framer-motion';
+import { useNavigate } from 'react-router-dom';
 import {
   ArrowDownRight,
   ArrowUpRight,
   BarChart3,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Download,
   Edit2,
+  FileText,
   Layers,
   Loader2,
+  PiggyBank,
   Plus,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
   TrendingDown,
   TrendingUp,
-  Upload,
 } from 'lucide-react';
 import Papa from 'papaparse';
-import { transactionService } from '@/services/api';
+import { budgetService, transactionService } from '@/services/api';
 import {
   aiApi,
   type BatchClassifyItemResult,
   type ClassifierEvaluationReport,
 } from '@/services/aiApi';
-import { Badge, Card, ConfirmDialog, EmptyState, Modal } from '@/components/ui';
+import { Badge, Card, ConfirmDialog, EmptyState } from '@/components/ui';
 import { formatCurrency, formatDate, getToday } from '@/utils';
-import type { PaginatedResponse, Transaction, TransactionFormData, TransactionType } from '@/types';
+import type {
+  Budget,
+  PaginatedResponse,
+  StatementImportResponse,
+  StatementParseResult,
+  Transaction,
+} from '@/types';
 import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '@/types';
 import { AddTransactionModal } from '@/components/modals/AddTransactionModal';
+import { StatementImportModal } from '@/components/modals/StatementImportModal';
 import { SampleLedgerBanner } from '@/components/ai/SampleLedgerBanner';
 
 function pct(v: number | null | undefined): string {
@@ -197,6 +208,7 @@ function MlEvaluationCard({ report }: { report: ClassifierEvaluationReport | nul
 }
 
 export default function TransactionsPage() {
+  const navigate = useNavigate();
   const [transactions, setTransactions] = useState<PaginatedResponse<Transaction>>({
     data: [],
     total: 0,
@@ -204,12 +216,15 @@ export default function TransactionsPage() {
     per_page: 15,
     total_pages: 0,
   });
+  const [activeBudget, setActiveBudget] = useState<Budget | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Modals
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTxn, setEditingTxn] = useState<Transaction | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Transaction | null>(null);
+  const [resetDialogOpen, setResetDialogOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   // Filters
   const [search, setSearch] = useState('');
@@ -217,10 +232,13 @@ export default function TransactionsPage() {
   const [categoryFilter, setCategoryFilter] = useState<string>('');
   const [page, setPage] = useState(1);
 
-  // CSV Import
-  const [saving, setSaving] = useState(false);
+  // Statement PDF Import
   const [importModalOpen, setImportModalOpen] = useState(false);
-  const [csvPreview, setCsvPreview] = useState<TransactionFormData[]>([]);
+  const [bannerRefreshKey, setBannerRefreshKey] = useState(0);
+  const [importBanner, setImportBanner] = useState<{
+    result: StatementImportResponse;
+    period: string;
+  } | null>(null);
 
   // AI Classification & Feedback Loop state
   const [aiPredictions, setAiPredictions] = useState<Record<string, BatchClassifyItemResult>>({});
@@ -233,19 +251,22 @@ export default function TransactionsPage() {
     confidence?: number;
   } | null>(null);
   const [evalReport, setEvalReport] = useState<ClassifierEvaluationReport | null>(null);
-  const [showEval, setShowEval] = useState(false);
 
   const loadTransactions = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await transactionService.list({
-        page,
-        per_page: 15,
-        type: typeFilter || undefined,
-        category: categoryFilter || undefined,
-        search: search || undefined,
-      });
+      const [result, budgets] = await Promise.all([
+        transactionService.list({
+          page,
+          per_page: 15,
+          type: typeFilter || undefined,
+          category: categoryFilter || undefined,
+          search: search || undefined,
+        }),
+        budgetService.list().catch(() => [] as Budget[]),
+      ]);
       setTransactions(result);
+      setActiveBudget(budgets.length > 0 ? budgets[0] : null);
     } catch (err) {
       console.error('Failed to load transactions:', err);
     } finally {
@@ -351,6 +372,24 @@ export default function TransactionsPage() {
     }
   }
 
+  async function onResetLedgerConfirm() {
+    setResetting(true);
+    try {
+      await transactionService.resetAll(true);
+      setResetDialogOpen(false);
+      setImportBanner(null);
+      setAiMessage(null);
+      setAiPredictions({});
+      setPage(1);
+      setBannerRefreshKey((k) => k + 1);
+      await loadTransactions();
+    } catch (err) {
+      console.error('Reset ledger error:', err);
+    } finally {
+      setResetting(false);
+    }
+  }
+
   function exportCSV() {
     const csvData = transactions.data.map((t) => ({
       Date: t.date,
@@ -370,61 +409,29 @@ export default function TransactionsPage() {
     URL.revokeObjectURL(url);
   }
 
-  function handleCSVUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    Papa.parse(file, {
-      header: true,
-      skipEmptyLines: true,
-      complete: (results) => {
-        const rows: TransactionFormData[] = [];
-        for (const row of results.data as Record<string, string>[]) {
-          const type = (row.Type || row.type || '').toLowerCase();
-          if (type !== 'income' && type !== 'expense') continue;
-          const amount = parseFloat(row.Amount || row.amount || '0');
-          if (isNaN(amount) || amount <= 0) continue;
-
-          rows.push({
-            type: type as TransactionType,
-            amount,
-            category: row.Category || row.category || 'Other',
-            description: row.Description || row.description || 'Imported Entry',
-            date: row.Date || row.date || getToday(),
-            payment_method: row['Payment Method'] || row.payment_method || '',
-          });
-        }
-        setCsvPreview(rows);
-        setImportModalOpen(true);
-      },
-    });
-    e.target.value = '';
+  function handleStatementImported(result: StatementImportResponse, parsed: StatementParseResult) {
+    setImportBanner({ result, period: parsed.statement_period });
+    setPage(1);
+    setBannerRefreshKey((k) => k + 1);
+    void loadTransactions();
   }
 
-  async function importCSV() {
-    if (csvPreview.length === 0) return;
-    setSaving(true);
-    try {
-      await transactionService.bulkCreate(csvPreview);
-      setImportModalOpen(false);
-      setCsvPreview([]);
-      await loadTransactions();
-    } catch (err) {
-      console.error('Import error:', err);
-    } finally {
-      setSaving(false);
-    }
-  }
+  // Full-ledger (all matching transactions) totals returned by backend; falls back to page sum if absent
+  const totalInflows =
+    transactions.summary?.total_income ??
+    transactions.data.filter((t) => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
 
-  const totalInflows = transactions.data
-    .filter((t) => t.type === 'income')
-    .reduce((sum, t) => sum + t.amount, 0);
+  const totalOutflows =
+    transactions.summary?.total_expenses ??
+    transactions.data.filter((t) => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
 
-  const totalOutflows = transactions.data
-    .filter((t) => t.type === 'expense')
-    .reduce((sum, t) => sum + t.amount, 0);
-
-  const netBalance = totalInflows - totalOutflows;
+  const netBalance = transactions.summary?.net_balance ?? totalInflows - totalOutflows;
+  const incomeCount =
+    transactions.summary?.income_count ?? transactions.data.filter((t) => t.type === 'income').length;
+  const expenseCount =
+    transactions.summary?.expense_count ?? transactions.data.filter((t) => t.type === 'expense').length;
+  const isFiltered = Boolean(search || typeFilter || categoryFilter);
+  const scopeLabel = isFiltered ? 'Filtered' : `All ${transactions.total}`;
   const allFilterCategories = Array.from(new Set([...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES]));
 
   return (
@@ -455,11 +462,14 @@ export default function TransactionsPage() {
             <span>AI Auto-Classify Page</span>
           </button>
 
-          <label className="btn-secondary text-xs flex items-center gap-1.5 py-2 px-3 cursor-pointer">
-            <Upload className="w-3.5 h-3.5" />
-            <span>Import CSV</span>
-            <input type="file" accept=".csv" className="hidden" onChange={handleCSVUpload} />
-          </label>
+          <button
+            type="button"
+            onClick={() => setImportModalOpen(true)}
+            className="btn-primary text-xs flex items-center gap-1.5 py-2 px-3.5 shadow-sm"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Import Statement PDF</span>
+          </button>
 
           <button
             onClick={exportCSV}
@@ -472,20 +482,96 @@ export default function TransactionsPage() {
 
           <button
             onClick={openAdd}
-            className="btn-primary text-xs flex items-center gap-1.5 py-2 px-3.5 shadow-sm"
+            className="btn-secondary text-xs flex items-center gap-1.5 py-2 px-3"
           >
             <Plus className="w-4 h-4" />
             <span>Add Transaction</span>
           </button>
+
+          {transactions.total > 0 && (
+            <button
+              type="button"
+              onClick={() => setResetDialogOpen(true)}
+              className="text-xs flex items-center gap-1.5 py-2 px-3 rounded-xl border border-negative/30 text-negative bg-negative/[0.06] hover:bg-negative/15 font-medium transition-colors"
+              title="Clear all transactions & budgets to start fresh or re-upload a statement"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Reset Ledger</span>
+            </button>
+          )}
         </div>
       </div>
 
       <SampleLedgerBanner
+        key={bannerRefreshKey}
+        onUploadStatement={() => setImportModalOpen(true)}
         onChanged={() => {
           setPage(1);
           loadTransactions();
         }}
       />
+
+      {/* Post-import calculated summary banner */}
+      {importBanner && (
+        <div className="rounded-2xl border border-positive/30 bg-positive/[0.06] px-4 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <CheckCircle2 className="w-5 h-5 text-positive shrink-0 mt-0.5" />
+            <div className="text-xs">
+              <p className="font-bold text-text-primary">
+                Statement PDF Imported & Calculated ({importBanner.period})
+              </p>
+              <p className="text-text-secondary mt-0.5">
+                Imported <strong>{importBanner.result.imported_count}</strong> new transaction(s)
+                {(importBanner.result.duplicates_skipped ?? 0) > 0 && (
+                  <> ({importBanner.result.duplicates_skipped} duplicate(s) skipped)</>
+                )}
+                {' '}· Total Received:{' '}
+                <strong className="text-positive">
+                  {formatCurrency(importBanner.result.summary.total_income)}
+                </strong>{' '}
+                · Total Spent:{' '}
+                <strong className="text-negative">
+                  {formatCurrency(importBanner.result.summary.total_expenses)}
+                </strong>{' '}
+                · Final Net:{' '}
+                <strong
+                  className={
+                    importBanner.result.summary.net_balance >= 0 ? 'text-positive' : 'text-negative'
+                  }
+                >
+                  {importBanner.result.summary.net_balance >= 0 ? '+' : ''}
+                  {formatCurrency(importBanner.result.summary.net_balance)}
+                </strong>
+                {importBanner.result.budget && (
+                  <>
+                    {' '}
+                    · Monthly Budget Set:{' '}
+                    <strong className="text-primary">
+                      {formatCurrency(importBanner.result.budget.total_limit)}/mo
+                    </strong>
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard')}
+              className="btn-primary text-xs py-1.5 px-3"
+            >
+              View Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/budgets')}
+              className="btn-secondary text-xs py-1.5 px-3"
+            >
+              View Budget
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ML classification status */}
       {(aiMessage || classifying) && (
@@ -502,39 +588,72 @@ export default function TransactionsPage() {
       {/* Collapsible ML Model Evaluation */}
       <MlEvaluationCard report={evalReport} />
 
-      {/* Quick Summary Cards */}
-      {transactions.data.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      {/* Final Calculated Summary Cards (Full Ledger / Filtered Total + Active Budget) */}
+      {transactions.total > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <Card className="p-3.5 border-card-border flex items-center justify-between">
             <div>
-              <p className="text-[11px] font-medium text-text-muted uppercase">Inflows (Page)</p>
-              <p className="text-lg font-bold text-positive">{formatCurrency(totalInflows)}</p>
+              <p className="text-[11px] font-medium text-text-muted uppercase">
+                Total Received ({scopeLabel})
+              </p>
+              <p className="text-lg font-bold text-positive tabular-nums">{formatCurrency(totalInflows)}</p>
+              <p className="text-[11px] text-text-muted mt-0.5">{incomeCount} inflow transaction(s)</p>
             </div>
-            <div className="w-8 h-8 rounded-lg bg-positive/10 text-positive flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg bg-positive/10 text-positive flex items-center justify-center shrink-0">
               <TrendingUp className="w-4 h-4" />
             </div>
           </Card>
 
           <Card className="p-3.5 border-card-border flex items-center justify-between">
             <div>
-              <p className="text-[11px] font-medium text-text-muted uppercase">Outflows (Page)</p>
-              <p className="text-lg font-bold text-negative">{formatCurrency(totalOutflows)}</p>
+              <p className="text-[11px] font-medium text-text-muted uppercase">
+                Total Expenses ({scopeLabel})
+              </p>
+              <p className="text-lg font-bold text-negative tabular-nums">{formatCurrency(totalOutflows)}</p>
+              <p className="text-[11px] text-text-muted mt-0.5">{expenseCount} expense transaction(s)</p>
             </div>
-            <div className="w-8 h-8 rounded-lg bg-negative/10 text-negative flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg bg-negative/10 text-negative flex items-center justify-center shrink-0">
               <TrendingDown className="w-4 h-4" />
             </div>
           </Card>
 
           <Card className="p-3.5 border-card-border flex items-center justify-between">
             <div>
-              <p className="text-[11px] font-medium text-text-muted uppercase">Net Differential</p>
-              <p className={`text-lg font-bold ${netBalance >= 0 ? 'text-positive' : 'text-negative'}`}>
+              <p className="text-[11px] font-medium text-text-muted uppercase">Final Calculated Net</p>
+              <p
+                className={`text-lg font-bold tabular-nums ${
+                  netBalance >= 0 ? 'text-positive' : 'text-negative'
+                }`}
+              >
                 {netBalance >= 0 ? '+' : ''}
                 {formatCurrency(netBalance)}
               </p>
+              <p className="text-[11px] text-text-muted mt-0.5">
+                {netBalance >= 0 ? 'Net surplus' : 'Net deficit'} across {transactions.total} records
+              </p>
             </div>
-            <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
               <Layers className="w-4 h-4" />
+            </div>
+          </Card>
+
+          <Card
+            className="p-3.5 border-card-border flex items-center justify-between hover:border-primary/50 transition-colors"
+            onClick={() => navigate('/budgets')}
+          >
+            <div>
+              <p className="text-[11px] font-medium text-text-muted uppercase">Monthly Budget Plan</p>
+              <p className="text-lg font-bold text-primary tabular-nums">
+                {activeBudget ? `${formatCurrency(activeBudget.total_limit)}/mo` : 'Not set'}
+              </p>
+              <p className="text-[11px] text-text-muted mt-0.5">
+                {activeBudget
+                  ? `${activeBudget.categories.length} category caps · View budget`
+                  : 'Import PDF to auto-generate'}
+              </p>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
+              <PiggyBank className="w-4 h-4" />
             </div>
           </Card>
         </div>
@@ -618,14 +737,18 @@ export default function TransactionsPage() {
         </Card>
       ) : transactions.data.length === 0 ? (
         <EmptyState
-          icon={ArrowUpRight}
+          icon={FileText}
           title={search || typeFilter || categoryFilter ? 'No matching records found' : 'No transactions recorded yet'}
           description={
             search || typeFilter || categoryFilter
               ? 'Try adjusting your search query or filters to find specific entries.'
-              : 'Add your first transaction manually or import a bank statement CSV to begin tracking real cash flow.'
+              : 'Import your Google Pay or bank statement PDF to automatically calculate expenses, totals, and your monthly budget.'
           }
-          action={{ label: 'Record Transaction', onClick: openAdd }}
+          action={
+            search || typeFilter || categoryFilter
+              ? { label: 'Record Transaction', onClick: openAdd }
+              : { label: 'Import Statement PDF', onClick: () => setImportModalOpen(true) }
+          }
         />
       ) : (
         <Card className="p-0 overflow-hidden border-card-border">
@@ -794,41 +917,12 @@ export default function TransactionsPage() {
         </Card>
       )}
 
-      {/* CSV Import Preview Modal */}
-      <Modal
+      {/* Statement PDF Import & Budget Calculation Modal */}
+      <StatementImportModal
         isOpen={importModalOpen}
         onClose={() => setImportModalOpen(false)}
-        title={`Import ${csvPreview.length} CSV Transaction(s)`}
-      >
-        <div className="space-y-4">
-          <p className="text-xs text-text-secondary">
-            Review the parsed rows below before inserting into your verified transaction ledger.
-          </p>
-          <div className="max-h-60 overflow-y-auto divide-y divide-card-border border border-card-border rounded-xl">
-            {csvPreview.slice(0, 20).map((row, idx) => (
-              <div key={idx} className="px-3 py-2 flex items-center justify-between text-xs">
-                <div className="truncate">
-                  <span className="font-semibold text-text-primary">{row.description}</span>
-                  <span className="text-text-muted ml-2">
-                    {row.category} · {row.date}
-                  </span>
-                </div>
-                <span className={row.type === 'income' ? 'text-positive font-semibold' : 'text-negative font-semibold'}>
-                  {formatCurrency(row.amount)}
-                </span>
-              </div>
-            ))}
-          </div>
-          <div className="flex justify-end gap-2">
-            <button onClick={() => setImportModalOpen(false)} className="btn-secondary text-xs">
-              Cancel
-            </button>
-            <button onClick={importCSV} disabled={saving} className="btn-primary text-xs">
-              {saving ? 'Importing...' : 'Confirm Import'}
-            </button>
-          </div>
-        </div>
-      </Modal>
+        onImported={handleStatementImported}
+      />
 
       <AddTransactionModal
         isOpen={modalOpen}
@@ -859,6 +953,17 @@ export default function TransactionsPage() {
         danger
         onConfirm={onDeleteConfirm}
         onClose={() => setDeleteTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={resetDialogOpen}
+        title="Reset Transactions Ledger?"
+        description={`This will clear all ${transactions.total} recorded transaction(s) and their generated budgets so you can start clean or re-upload your Statement PDF without duplicates.`}
+        confirmLabel="Reset All Data"
+        danger
+        loading={resetting}
+        onConfirm={onResetLedgerConfirm}
+        onClose={() => setResetDialogOpen(false)}
       />
     </div>
   );
