@@ -11,6 +11,12 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+
+    // Allow your ngrok domain
+    allowedHosts: [
+      'drinkable-epilogue-bouncing.ngrok-free.dev',
+    ],
+
     proxy: {
       '/api': {
         target: 'http://localhost:8000',

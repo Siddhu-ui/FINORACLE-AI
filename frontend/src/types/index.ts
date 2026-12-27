@@ -39,6 +39,7 @@ export interface UserProfile {
   income_type?: IncomeType;
   additional_income_sources?: AdditionalIncomeSource[];
   planning_period_start_day?: number; // e.g. 1st of month
+  savings_rate_target?: number; // user-editable target savings rate (%)
   onboarding_completed?: boolean;
   currency: string;
   created_at: string;
@@ -381,6 +382,8 @@ export interface DashboardData {
   net_cash_flow: number;
   savings: number;
   savings_rate: number;
+  savings_rate_target?: number;
+  has_income?: boolean;
   total_budget_allocated: number;
   budget_utilization: number;
   has_data: boolean;

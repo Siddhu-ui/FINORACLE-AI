@@ -31,12 +31,12 @@ import type { Scenario, ScenarioData, ScenarioImpact } from '@/types';
 interface SimulationChange {
   id: string;
   type:
-    | 'income_increase'
-    | 'income_decrease'
-    | 'expense_increase'
-    | 'expense_decrease'
-    | 'one_time_expense'
-    | 'new_loan_emi';
+  | 'income_increase'
+  | 'income_decrease'
+  | 'expense_increase'
+  | 'expense_decrease'
+  | 'one_time_expense'
+  | 'new_loan_emi';
   label: string;
   amount: number;
 }
@@ -478,7 +478,7 @@ export default function ScenariosPage() {
                     <Badge
                       variant={
                         aiResult.affordability.verdict.includes('comfortable') ||
-                        aiResult.affordability.verdict.includes('caution')
+                          aiResult.affordability.verdict.includes('caution')
                           ? 'positive'
                           : 'warning'
                       }
@@ -501,9 +501,8 @@ export default function ScenariosPage() {
                       className="text-xs text-text-primary flex items-start gap-1.5"
                     >
                       <AlertTriangle
-                        className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
-                          flag.severity === 'high' ? 'text-negative' : 'text-warning'
-                        }`}
+                        className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${flag.severity === 'high' ? 'text-negative' : 'text-warning'
+                          }`}
                       />
                       <span>{flag.message}</span>
                     </li>
@@ -643,15 +642,13 @@ export default function ScenariosPage() {
             </Card>
 
             <Card
-              className={`p-4 border-l-4 ${
-                activeMonthlyDelta >= 0 ? 'border-l-positive' : 'border-l-negative'
-              }`}
+              className={`p-4 border-l-4 ${activeMonthlyDelta >= 0 ? 'border-l-positive' : 'border-l-negative'
+                }`}
             >
               <span className="text-[11px] font-semibold text-text-muted uppercase">Monthly Net Delta</span>
               <p
-                className={`text-lg font-bold mt-1 ${
-                  activeMonthlyDelta >= 0 ? 'text-positive' : 'text-negative'
-                }`}
+                className={`text-lg font-bold mt-1 ${activeMonthlyDelta >= 0 ? 'text-positive' : 'text-negative'
+                  }`}
               >
                 {activeMonthlyDelta >= 0 ? '+' : ''}
                 {formatCurrency(activeMonthlyDelta)}
@@ -667,16 +664,15 @@ export default function ScenariosPage() {
             <Card className="p-4 border-l-4 border-l-secondary">
               <span className="text-[11px] font-semibold text-text-muted uppercase">12-Month Net Impact</span>
               <p
-                className={`text-lg font-bold mt-1 ${
-                  active12mDelta >= 0 ? 'text-positive' : 'text-negative'
-                }`}
+                className={`text-lg font-bold mt-1 ${active12mDelta >= 0 ? 'text-positive' : 'text-negative'
+                  }`}
               >
                 {active12mDelta >= 0 ? '+' : ''}
                 {formatCurrency(active12mDelta)}
               </p>
               <p className="text-[11px] text-text-secondary">
                 {aiResult?.simulation?.impact.runway_months !== null &&
-                aiResult?.simulation?.impact.runway_months !== undefined
+                  aiResult?.simulation?.impact.runway_months !== undefined
                   ? `Runway: ${aiResult.simulation.impact.runway_months} mo`
                   : '12-month cumulative delta'}
               </p>
@@ -712,9 +708,8 @@ export default function ScenariosPage() {
                           {fmt(row.projected)}
                         </td>
                         <td
-                          className={`py-2.5 pl-3 text-right tabular-nums font-semibold ${
-                            row.delta >= 0 ? 'text-positive' : 'text-negative'
-                          }`}
+                          className={`py-2.5 pl-3 text-right tabular-nums font-semibold ${row.delta >= 0 ? 'text-positive' : 'text-negative'
+                            }`}
                         >
                           {row.delta > 0 ? '+' : ''}
                           {fmt(row.delta)}

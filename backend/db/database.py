@@ -25,6 +25,7 @@ SCHEMA_STATEMENTS: List[str] = [
         planning_period_start_day INTEGER DEFAULT 1,
         currency TEXT DEFAULT 'INR',
         primary_goal TEXT DEFAULT '',
+        savings_rate_target REAL NOT NULL DEFAULT 20.0,
         onboarding_completed INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -171,10 +172,13 @@ def init_db() -> Path:
     with get_connection() as conn:
         for stmt in SCHEMA_STATEMENTS:
             conn.execute(stmt)
-        # Additive, idempotent migration for databases created before sample-data support
+        # Additive, idempotent migrations for existing databases
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(transactions)").fetchall()}
         if "is_sample" not in cols:
             conn.execute("ALTER TABLE transactions ADD COLUMN is_sample INTEGER NOT NULL DEFAULT 0")
+        user_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "savings_rate_target" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN savings_rate_target REAL NOT NULL DEFAULT 20.0")
     return db_path
 
 

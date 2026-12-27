@@ -119,4 +119,85 @@ describe('FinanceBentoGrid', () => {
     expect(actions.onOpenBudgets).toHaveBeenCalledOnce();
     expect(actions.onOpenGoals).toHaveBeenCalledOnce();
   });
+
+  it('supports negative savings rates, balance masking, inline target edit, and drawer triggers', async () => {
+    const onExploreCashFlow = vi.fn();
+    const onViewSavings = vi.fn();
+    const onToggleHideBalances = vi.fn();
+    const onSaveSavingsTarget = vi.fn();
+
+    const deficitData: DashboardData = {
+      ...emptyData,
+      total_income: 8765,
+      actual_income: 8765,
+      total_expenses: 9421.9,
+      net_cash_flow: -656.9,
+      savings: 0,
+      savings_rate: -7.5,
+      savings_rate_target: 25,
+      has_income: true,
+      has_data: true,
+    };
+
+    const { rerender } = render(
+      <FinanceBentoGrid
+        data={deficitData}
+        periodLabel="all time"
+        savingsTarget={25}
+        hideBalances={false}
+        onToggleHideBalances={onToggleHideBalances}
+        onSaveSavingsTarget={onSaveSavingsTarget}
+        onExploreCashFlow={onExploreCashFlow}
+        onViewSavings={onViewSavings}
+        onAddTransaction={vi.fn()}
+        onOpenTransactions={vi.fn()}
+        onOpenBudgets={vi.fn()}
+        onOpenGoals={vi.fn()}
+        onConfigureIncome={vi.fn()}
+      />
+    );
+
+    // Negative savings rate is rendered faithfully (not clamped to 0.0%)
+    expect(screen.getByText('-7.5%')).toBeTruthy();
+    expect(screen.getByText('Target: 25%')).toBeTruthy();
+
+    // Balance visibility toggle does not trigger Explore Details
+    fireEvent.click(screen.getByRole('button', { name: 'Hide balances' }));
+    expect(onToggleHideBalances).toHaveBeenCalledOnce();
+    expect(onExploreCashFlow).not.toHaveBeenCalled();
+
+    // Clicking Explore Details & View Savings opens respective drawers
+    fireEvent.click(screen.getByRole('button', { name: /Explore Details/i }));
+    expect(onExploreCashFlow).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole('button', { name: /View Savings/i }));
+    expect(onViewSavings).toHaveBeenCalledOnce();
+
+    // Inline target editing persists updated target without opening drawer
+    fireEvent.click(screen.getByRole('button', { name: /Target: 25%/i }));
+    const input = screen.getByLabelText('Edit savings rate target percentage');
+    fireEvent.change(input, { target: { value: '30' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save savings target' }));
+    expect(onSaveSavingsTarget).toHaveBeenCalledWith(30);
+
+    // Masked balance hides currency values
+    rerender(
+      <FinanceBentoGrid
+        data={deficitData}
+        periodLabel="all time"
+        savingsTarget={30}
+        hideBalances={true}
+        onToggleHideBalances={onToggleHideBalances}
+        onSaveSavingsTarget={onSaveSavingsTarget}
+        onExploreCashFlow={onExploreCashFlow}
+        onViewSavings={onViewSavings}
+        onAddTransaction={vi.fn()}
+        onOpenTransactions={vi.fn()}
+        onOpenBudgets={vi.fn()}
+        onOpenGoals={vi.fn()}
+        onConfigureIncome={vi.fn()}
+      />
+    );
+    expect(screen.getAllByText('₹•••••').length).toBeGreaterThan(0);
+  });
 });

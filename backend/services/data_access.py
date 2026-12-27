@@ -35,6 +35,7 @@ def _row_to_profile(row: Any) -> Dict[str, Any]:
         "planning_period_start_day": int(d.get("planning_period_start_day") or 1),
         "currency": d.get("currency") or "INR",
         "primary_goal": d.get("primary_goal") or "",
+        "savings_rate_target": float(d.get("savings_rate_target") if d.get("savings_rate_target") is not None else 20.0),
         "onboarding_completed": bool(d.get("onboarding_completed")),
         "created_at": d.get("created_at") or "",
         "updated_at": d.get("updated_at") or "",
@@ -162,6 +163,11 @@ class UserDataAccess:
         if onboarding_val is None:
             onboarding_val = current["onboarding_completed"]
 
+        savings_target_val = updates.get("savings_rate_target")
+        if savings_target_val is None:
+            savings_target_val = current.get("savings_rate_target", 20.0)
+        savings_target_val = max(1.0, min(80.0, float(savings_target_val)))
+
         now = _utc_now()
         with get_connection() as conn:
             conn.execute(
@@ -178,6 +184,7 @@ class UserDataAccess:
                     planning_period_start_day = ?,
                     currency = ?,
                     primary_goal = ?,
+                    savings_rate_target = ?,
                     onboarding_completed = ?,
                     updated_at = ?
                 WHERE id = ?
@@ -194,6 +201,7 @@ class UserDataAccess:
                     int(updates.get("planning_period_start_day") or current["planning_period_start_day"]),
                     str(updates.get("currency") or current["currency"]),
                     str(updates.get("primary_goal") if updates.get("primary_goal") is not None else current["primary_goal"]),
+                    savings_target_val,
                     1 if onboarding_val else 0,
                     now,
                     self.user_id,

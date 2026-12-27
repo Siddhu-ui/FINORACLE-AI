@@ -365,10 +365,32 @@ def test_parse_real_pdf_and_full_api_flow():
     assert reimp_replace.json()["existing_removed"] == 3
     assert reimp_replace.json()["summary"]["total_expenses"] == 711.4
 
+    # Verify per-user savings_rate_target persistence and negative savings rate support
+    prof_res = client.put("/api/profile", headers=headers, json={"savings_rate_target": 32})
+    assert prof_res.status_code == 200
+    assert prof_res.json()["savings_rate_target"] == 32.0
+
+    # Add an expense exceeding income to verify negative savings rate is NOT clamped to 0.0
+    client.post(
+        "/api/transactions",
+        headers=headers,
+        json={
+            "type": "expense",
+            "amount": 1000.0,
+            "category": "Shopping",
+            "description": "Large purchase",
+            "date": "2026-09-10",
+        },
+    )
+    deficit_dash = client.get("/api/dashboard?start_date=2000-01-01&end_date=2099-12-31", headers=headers).json()
+    assert deficit_dash["savings_rate_target"] == 32.0
+    assert deficit_dash["savings_rate"] < 0
+    assert deficit_dash["has_income"] is True
+
     # Reset Ledger endpoint clears all transactions and budgets cleanly
     reset_res = client.delete("/api/transactions/reset?clear_budgets=true", headers=headers)
     assert reset_res.status_code == 200
-    assert reset_res.json()["transactions_removed"] == 3
+    assert reset_res.json()["transactions_removed"] == 4
     after_reset = client.get("/api/transactions", headers=headers).json()
     assert after_reset["total"] == 0
     assert after_reset["summary"]["total_expenses"] == 0.0

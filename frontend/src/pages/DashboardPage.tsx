@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import {
   Wallet,
@@ -15,14 +15,17 @@ import {
   Info,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
-import { dashboardService, profileService } from '@/services/api';
+import { dashboardService, profileService, transactionService } from '@/services/api';
 import { StatCardSkeleton } from '@/components/ui';
 import { SampleLedgerBanner } from '@/components/ai/SampleLedgerBanner';
 import { FinanceBentoGrid } from '@/components/dashboard/FinanceBentoGrid';
+import { NetCashFlowDrawer } from '@/components/dashboard/NetCashFlowDrawer';
+import { SavingsRateDrawer } from '@/components/dashboard/SavingsRateDrawer';
 import type {
   DashboardData,
   StatementImportResponse,
   StatementParseResult,
+  Transaction,
   UserProfile,
 } from '@/types';
 import { useNavigate } from 'react-router-dom';
@@ -34,6 +37,7 @@ import { formatCurrency } from '@/utils';
 type PeriodFilter = 'all_time' | 'this_month' | 'last_month' | 'last_3_months';
 
 const PERIOD_STORAGE_KEY = 'finoracle_dashboard_period';
+const HIDE_BALANCE_STORAGE_KEY = 'finoracle_hide_balances';
 
 /** Format a local Date as YYYY-MM-DD without UTC timezone shift (fixes IST off-by-one-day bug). */
 function toLocalISODate(d: Date): string {
@@ -41,6 +45,29 @@ function toLocalISODate(d: Date): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+function getDateBoundsForPeriod(activePeriod: PeriodFilter): { start: string; end: string } {
+  const now = new Date();
+  let start: string;
+  let end: string = toLocalISODate(now);
+
+  if (activePeriod === 'this_month') {
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    start = toLocalISODate(monthStart);
+  } else if (activePeriod === 'last_month') {
+    const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0);
+    start = toLocalISODate(lastMonthStart);
+    end = toLocalISODate(lastMonthEnd);
+  } else if (activePeriod === 'last_3_months') {
+    const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 2, 1);
+    start = toLocalISODate(threeMonthsAgo);
+  } else {
+    start = '2000-01-01';
+    end = '2099-12-31';
+  }
+  return { start, end };
 }
 
 function getInitialPeriod(): PeriodFilter {
@@ -55,16 +82,33 @@ function getInitialPeriod(): PeriodFilter {
   return 'all_time';
 }
 
+function getInitialHideBalances(): boolean {
+  try {
+    return localStorage.getItem(HIDE_BALANCE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export default function DashboardPage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [period, setPeriodState] = useState<PeriodFilter>(getInitialPeriod);
+  const [hideBalances, setHideBalances] = useState<boolean>(getInitialHideBalances);
+  const [savingsTarget, setSavingsTarget] = useState<number>(20);
 
-  // Modals
+  // Modals & Progressive-Disclosure Drawers
   const [isAddTxnOpen, setIsAddTxnOpen] = useState(false);
   const [isIncomeModalOpen, setIsIncomeModalOpen] = useState(false);
   const [isStatementModalOpen, setIsStatementModalOpen] = useState(false);
+  const [activeDrawer, setActiveDrawer] = useState<'cashflow' | 'savings' | null>(null);
+
+  // On-demand period transactions cache (fetched only when a drawer opens — zero unnecessary API calls)
+  const [drawerTxns, setDrawerTxns] = useState<Transaction[]>([]);
+  const [loadingDrawerTxns, setLoadingDrawerTxns] = useState(false);
+  const drawerCacheKeyRef = useRef<string | null>(null);
+
   const [bannerRefreshKey, setBannerRefreshKey] = useState(0);
   const [importedNotice, setImportedNotice] = useState<{
     result: StatementImportResponse;
@@ -73,11 +117,24 @@ export default function DashboardPage() {
 
   const setPeriod = useCallback((next: PeriodFilter) => {
     setPeriodState(next);
+    drawerCacheKeyRef.current = null;
     try {
       localStorage.setItem(PERIOD_STORAGE_KEY, next);
     } catch {
       // ignore storage errors
     }
+  }, []);
+
+  const toggleHideBalances = useCallback(() => {
+    setHideBalances((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(HIDE_BALANCE_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   }, []);
 
   const { user } = useAuth();
@@ -88,27 +145,7 @@ export default function DashboardPage() {
     const activePeriod = overridePeriod ?? period;
     setLoading(true);
     try {
-      const now = new Date();
-      let start: string;
-      let end: string = toLocalISODate(now);
-
-      if (activePeriod === 'this_month') {
-        const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-        start = toLocalISODate(monthStart);
-      } else if (activePeriod === 'last_month') {
-        const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0);
-        start = toLocalISODate(lastMonthStart);
-        end = toLocalISODate(lastMonthEnd);
-      } else if (activePeriod === 'last_3_months') {
-        const threeMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 2, 1);
-        start = toLocalISODate(threeMonthsAgo);
-      } else {
-        // all_time — matches the full verified Transactions Ledger 1:1
-        start = '2000-01-01';
-        end = '2099-12-31';
-      }
-
+      const { start, end } = getDateBoundsForPeriod(activePeriod);
       const [dashResult, profResult] = await Promise.all([
         dashboardService.getData(start, end),
         profileService.get(),
@@ -116,6 +153,10 @@ export default function DashboardPage() {
 
       setData(dashResult);
       setProfile(profResult);
+      const persistedTarget =
+        dashResult.savings_rate_target ?? profResult?.savings_rate_target ?? 20;
+      setSavingsTarget(persistedTarget);
+      drawerCacheKeyRef.current = null;
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
     } finally {
@@ -126,6 +167,49 @@ export default function DashboardPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  // Lazy-load exact period transactions only when a drawer is open (and cache per date range)
+  const ensureDrawerTransactions = useCallback(async (activePeriod: PeriodFilter) => {
+    const { start, end } = getDateBoundsForPeriod(activePeriod);
+    const cacheKey = `${start}_${end}`;
+    if (drawerCacheKeyRef.current === cacheKey) return;
+
+    setLoadingDrawerTxns(true);
+    try {
+      const res = await transactionService.list({
+        page: 1,
+        per_page: 1000,
+        start_date: start,
+        end_date: end,
+      });
+      setDrawerTxns(res.data);
+      drawerCacheKeyRef.current = cacheKey;
+    } catch (err) {
+      console.error('Failed to load drawer transactions:', err);
+    } finally {
+      setLoadingDrawerTxns(false);
+    }
+  }, []);
+
+  const openDrawer = useCallback(
+    (which: 'cashflow' | 'savings') => {
+      setActiveDrawer(which);
+      void ensureDrawerTransactions(period);
+    },
+    [ensureDrawerTransactions, period]
+  );
+
+  const handleSaveSavingsTarget = useCallback(async (nextTarget: number) => {
+    const clamped = Math.max(1, Math.min(80, Math.round(nextTarget)));
+    setSavingsTarget(clamped);
+    try {
+      const updated = await profileService.upsert({ savings_rate_target: clamped });
+      setProfile(updated);
+      setData((prev) => (prev ? { ...prev, savings_rate_target: clamped } : prev));
+    } catch (err) {
+      console.error('Failed to persist savings rate target:', err);
+    }
+  }, []);
 
   function handleStatementImported(result: StatementImportResponse, parsed: StatementParseResult) {
     setImportedNotice({ result, periodText: parsed.statement_period });
@@ -144,16 +228,25 @@ export default function DashboardPage() {
     year: 'numeric',
   });
 
+  const periodLabel =
+    period === 'this_month'
+      ? 'this month'
+      : period === 'last_month'
+        ? 'last month'
+        : period === 'last_3_months'
+          ? 'last three months'
+          : 'all time';
+
   const hasAnyFinancialActivity = data?.has_data ?? false;
   const periodHasNoTxButLedgerHasSome =
     (data?.period_transaction_count ?? 0) === 0 && (data?.total_transaction_count ?? 0) > 0;
 
   return (
-    <div className="space-y-6 min-w-0 w-full">
-      {/* 1. Header with Period Selector & Quick Actions */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-2 border-b border-card-border/60">
-        <div>
-          <div className="flex items-center gap-2">
+    <div className="space-y-5 min-w-0 w-full">
+      {/* 1. Header with Period Selector & Quick Actions (wraps cleanly with zero horizontal overflow) */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3.5 pb-2 border-b border-card-border/60">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-xl sm:text-2xl font-bold text-text-primary tracking-tight">
               {timeGreeting}, {userName}
             </h1>
@@ -162,7 +255,7 @@ export default function DashboardPage() {
             </span>
           </div>
           <p className="text-xs sm:text-sm text-text-secondary mt-0.5 flex items-center gap-1.5">
-            <Calendar className="w-3.5 h-3.5 text-text-muted" />
+            <Calendar className="w-3.5 h-3.5 text-text-muted shrink-0" />
             <span>Cycle: {currentMonthLabel}</span>
             {profile?.income_type && (
               <>
@@ -173,7 +266,7 @@ export default function DashboardPage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           {/* Period Filter Tabs */}
           <div className="flex items-center bg-card border border-card-border rounded-xl p-1 text-xs">
             {(
@@ -187,7 +280,7 @@ export default function DashboardPage() {
               <button
                 key={tab.id}
                 onClick={() => setPeriod(tab.id)}
-                className={`px-3 py-1.5 rounded-lg font-medium transition-all ${
+                className={`px-2.5 py-1.5 rounded-lg font-medium transition-all ${
                   period === tab.id
                     ? 'bg-primary text-white shadow-sm'
                     : 'text-text-secondary hover:text-text-primary'
@@ -202,7 +295,7 @@ export default function DashboardPage() {
           <button
             type="button"
             onClick={() => setIsStatementModalOpen(true)}
-            className="btn-primary text-xs flex items-center gap-1.5 py-2 px-3.5 shadow-sm"
+            className="btn-primary text-xs flex items-center gap-1.5 py-2 px-3 shadow-sm"
           >
             <FileText className="w-3.5 h-3.5" />
             <span>Import Statement PDF</span>
@@ -256,7 +349,7 @@ export default function DashboardPage() {
             key={item.path}
             type="button"
             onClick={() => navigate(item.path)}
-            className="group text-left flex items-start gap-3 p-3.5 rounded-2xl bg-card border border-card-border border-l-4 border-l-primary hover:shadow-md hover:border-primary/60 transition-all"
+            className="group text-left flex items-start gap-3 p-3.5 rounded-2xl bg-card border border-card-border border-l-4 border-l-primary hover:shadow-md hover:border-primary/60 transition-all min-w-0"
           >
             <div className="w-9 h-9 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
               <item.icon className="w-5 h-5" />
@@ -360,14 +453,14 @@ export default function DashboardPage() {
       {/* 2. Loading State */}
       {loading ? (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {Array.from({ length: 4 }).map((_, i) => (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {Array.from({ length: 3 }).map((_, i) => (
               <StatCardSkeleton key={i} />
             ))}
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="skeleton h-[300px] rounded-2xl" />
-            <div className="skeleton h-[300px] rounded-2xl" />
+            <div className="skeleton h-[260px] rounded-2xl" />
+            <div className="skeleton h-[260px] rounded-2xl" />
           </div>
         </div>
       ) : !hasAnyFinancialActivity ? (
@@ -453,20 +546,47 @@ export default function DashboardPage() {
         <>
           <FinanceBentoGrid
             data={data!}
-            periodLabel={
-              period === 'this_month'
-                ? 'this month'
-                : period === 'last_month'
-                  ? 'last month'
-                  : period === 'last_3_months'
-                    ? 'last three months'
-                    : 'all time'
-            }
+            periodLabel={periodLabel}
+            savingsTarget={savingsTarget}
+            hideBalances={hideBalances}
+            onToggleHideBalances={toggleHideBalances}
+            onSaveSavingsTarget={handleSaveSavingsTarget}
+            onExploreCashFlow={() => openDrawer('cashflow')}
+            onViewSavings={() => openDrawer('savings')}
             onAddTransaction={() => setIsAddTxnOpen(true)}
             onOpenTransactions={() => navigate('/transactions')}
             onOpenBudgets={() => navigate('/budgets')}
             onOpenGoals={() => navigate('/goals')}
             onConfigureIncome={() => setIsIncomeModalOpen(true)}
+          />
+
+          {/* Progressive-Disclosure Drawers (loaded on demand) */}
+          <NetCashFlowDrawer
+            open={activeDrawer === 'cashflow'}
+            onClose={() => setActiveDrawer(null)}
+            data={data!}
+            transactions={drawerTxns}
+            loadingTransactions={loadingDrawerTxns}
+            periodLabel={periodLabel}
+            hideBalances={hideBalances}
+            onOpenTransactionsPage={() => navigate('/transactions')}
+            onOpenScenariosPage={() => navigate('/scenarios')}
+          />
+
+          <SavingsRateDrawer
+            open={activeDrawer === 'savings'}
+            onClose={() => setActiveDrawer(null)}
+            data={data!}
+            transactions={drawerTxns}
+            loadingTransactions={loadingDrawerTxns}
+            periodLabel={periodLabel}
+            savingsTarget={savingsTarget}
+            onSaveTarget={handleSaveSavingsTarget}
+            onConfigureIncome={() => setIsIncomeModalOpen(true)}
+            onOpenGoalsPage={() => navigate('/goals')}
+            onGoalUpdated={() => {
+              void loadData();
+            }}
           />
         </>
       )}

@@ -34,6 +34,7 @@ class ProfileUpdateRequest(BaseModel):
     planning_period_start_day: Optional[int] = Field(default=None, ge=1, le=28)
     currency: Optional[str] = None
     primary_goal: Optional[str] = None
+    savings_rate_target: Optional[float] = Field(default=None, ge=1, le=80)
     onboarding_completed: Optional[bool] = None
 
 
@@ -699,9 +700,11 @@ async def get_dashboard(
             )
 
     planned_income = float(profile.get("monthly_income") or 0.0)
+    savings_rate_target = float(profile.get("savings_rate_target") if profile.get("savings_rate_target") is not None else 20.0)
     has_data = bool(all_txs or budgets or goals or planned_income > 0)
     all_summary = compute_period_summary(all_txs)
     all_dates = sorted(t["date"] for t in all_txs if t.get("date"))
+    raw_savings_rate = round(max(-999.9, min(100.0, float(summary["savings_rate"]))), 2) if summary["income"] > 0 else 0.0
 
     return {
         "planned_monthly_income": planned_income,
@@ -710,7 +713,9 @@ async def get_dashboard(
         "total_expenses": summary["expenses"],
         "net_cash_flow": summary["net_cash_flow"],
         "savings": summary["savings"],
-        "savings_rate": max(0.0, min(100.0, summary["savings_rate"])),
+        "savings_rate": raw_savings_rate,
+        "savings_rate_target": savings_rate_target,
+        "has_income": summary["income"] > 0,
         "total_budget_allocated": total_budget_allocated,
         "budget_utilization": round(budget_utilization, 2),
         "has_data": has_data,
