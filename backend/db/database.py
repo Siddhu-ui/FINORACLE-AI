@@ -54,6 +54,8 @@ SCHEMA_STATEMENTS: List[str] = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_tx_user_date ON transactions(user_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_tx_user_cat ON transactions(user_id, category)",
+    "CREATE INDEX IF NOT EXISTS idx_tx_user_type_date ON transactions(user_id, type, date)",
+    "CREATE INDEX IF NOT EXISTS idx_tx_user_date_created ON transactions(user_id, date DESC, created_at DESC)",
     """
     CREATE TABLE IF NOT EXISTS budgets (
         id TEXT PRIMARY KEY,
@@ -93,7 +95,7 @@ SCHEMA_STATEMENTS: List[str] = [
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         name TEXT NOT NULL,
         principal REAL NOT NULL CHECK (principal > 0),
-        interest_rate REAL NOT NULL CHECK (interest_rate > 0),
+        interest_rate REAL NOT NULL CHECK (interest_rate >= 0),
         tenure_months INTEGER NOT NULL CHECK (tenure_months > 0),
         emi REAL NOT NULL CHECK (emi > 0),
         created_at TEXT NOT NULL
@@ -155,7 +157,6 @@ def get_connection() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
     try:
         yield conn
         conn.commit()
@@ -170,6 +171,8 @@ def init_db() -> Path:
     """Create SQLite database file and all tables idempotently on startup."""
     db_path = get_db_path()
     with get_connection() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         for stmt in SCHEMA_STATEMENTS:
             conn.execute(stmt)
         # Additive, idempotent migrations for existing databases
@@ -179,6 +182,31 @@ def init_db() -> Path:
         user_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "savings_rate_target" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN savings_rate_target REAL NOT NULL DEFAULT 20.0")
+        # Allow 0% no-cost EMI loans on existing databases without losing any saved rows
+        loan_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='loans'"
+        ).fetchone()
+        if loan_sql_row and "interest_rate > 0" in str(loan_sql_row["sql"]):
+            conn.execute("ALTER TABLE loans RENAME TO loans_old")
+            conn.execute(
+                """
+                CREATE TABLE loans (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    principal REAL NOT NULL CHECK (principal > 0),
+                    interest_rate REAL NOT NULL CHECK (interest_rate >= 0),
+                    tenure_months INTEGER NOT NULL CHECK (tenure_months > 0),
+                    emi REAL NOT NULL CHECK (emi > 0),
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO loans (id, user_id, name, principal, interest_rate, tenure_months, emi, created_at) "
+                "SELECT id, user_id, name, principal, interest_rate, tenure_months, emi, created_at FROM loans_old"
+            )
+            conn.execute("DROP TABLE loans_old")
     return db_path
 
 

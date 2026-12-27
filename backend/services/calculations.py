@@ -10,15 +10,18 @@ def calculate_loan_emi(
 ) -> Dict[str, Any]:
     """
     Computes exact loan EMI using the standard formula:
-    EMI = P * r * (1 + r)^n / ((1 + r)^n - 1)
+    EMI = P * r * (1 + r)^n / ((1 + r)^n - 1)  (or P / n for 0% no-cost EMI)
     along with full amortization schedule and prepayment impact.
     """
-    if principal <= 0 or annual_rate_percent <= 0 or tenure_months <= 0:
-        raise ValueError("Principal, rate, and tenure must be positive values.")
+    if principal <= 0 or annual_rate_percent < 0 or tenure_months <= 0:
+        raise ValueError("Principal and tenure must be positive, and interest rate cannot be negative.")
 
     r = (annual_rate_percent / 100.0) / 12.0
-    factor = math.pow(1.0 + r, tenure_months)
-    emi = (principal * r * factor) / (factor - 1.0)
+    if r == 0:
+        emi = principal / tenure_months
+    else:
+        factor = math.pow(1.0 + r, tenure_months)
+        emi = (principal * r * factor) / (factor - 1.0)
     
     total_repayment = emi * tenure_months
     total_interest = total_repayment - principal

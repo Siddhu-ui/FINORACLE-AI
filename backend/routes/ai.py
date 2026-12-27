@@ -88,7 +88,7 @@ async def ai_status(auth: Dict[str, str] = Depends(require_current_user)):
 
 
 @router.post("/classify")
-async def ai_classify(
+def ai_classify(
     request: AIClassifyRequest,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
@@ -98,11 +98,12 @@ async def ai_classify(
         description=request.description,
         category_hint=request.category_hint,
         user_corrections=corrections,
+        user_id=auth["user_id"],
     )
 
 
 @router.post("/classify/batch")
-async def ai_classify_batch(
+def ai_classify_batch(
     request: AIBatchClassifyRequest,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
@@ -111,6 +112,7 @@ async def ai_classify_batch(
     predictions = classify_transactions_batch(
         items=[item.model_dump() for item in request.transactions],
         user_corrections=corrections,
+        user_id=auth["user_id"],
     )
     return {
         "predictions": predictions,
@@ -119,14 +121,14 @@ async def ai_classify_batch(
 
 
 @router.get("/classify/evaluation")
-async def ai_classify_evaluation(
+def ai_classify_evaluation(
     _auth: Dict[str, str] = Depends(require_current_user),
 ):
     return evaluate_classifier_benchmark()
 
 
 @router.post("/categories/correct")
-async def ai_correct_category(
+def ai_correct_category(
     request: AICorrectCategoryRequest,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
@@ -151,7 +153,7 @@ async def ai_correct_category(
 
 
 @router.get("/forecast")
-async def ai_forecast(
+def ai_forecast(
     months: int = Query(default=3, ge=1, le=6),
     auth: Dict[str, str] = Depends(require_current_user),
 ):
@@ -161,25 +163,26 @@ async def ai_forecast(
 
 
 @router.get("/anomalies")
-async def ai_anomalies(auth: Dict[str, str] = Depends(require_current_user)):
+def ai_anomalies(auth: Dict[str, str] = Depends(require_current_user)):
     da = UserDataAccess(auth["access_token"], auth["user_id"])
     transactions = da.get_transactions()
     return detect_unusual_spending(transactions=transactions)
 
 
 @router.get("/insights")
-async def ai_insights(
+def ai_insights(
     use_llm: bool = Query(default=False),
+    include_evaluation: bool = Query(default=False),
     auth: Dict[str, str] = Depends(require_current_user),
 ):
     da = UserDataAccess(auth["access_token"], auth["user_id"])
-    transactions = da.get_transactions()
-    profile = da.get_profile() or {}
-    budgets = da.get_budgets()
-    goals = da.get_goals()
+    bundle = da.get_dashboard_bundle(limit=5000)
+    transactions = bundle["transactions"]
+    profile = bundle["profile"]
+    budgets = bundle["budgets"]
+    goals = bundle["goals"]
     forecast = forecast_monthly_expenses(transactions=transactions, horizon_months=3)
     anomalies = detect_unusual_spending(transactions=transactions)
-    evaluation = evaluate_classifier_benchmark()
 
     result = generate_personalized_insights(
         profile=profile,
@@ -190,12 +193,14 @@ async def ai_insights(
         anomalies=anomalies,
         use_llm=use_llm,
     )
-    result["classification_evaluation"] = evaluation
+    # Only include the static 5-fold CV benchmark if explicitly requested or already warm in memory
+    if include_evaluation or evaluate_classifier_benchmark.cache_info().currsize > 0:
+        result["classification_evaluation"] = evaluate_classifier_benchmark()
     return result
 
 
 @router.post("/rag/query")
-async def ai_rag_query(
+def ai_rag_query(
     request: AIRagQueryRequest,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
@@ -208,7 +213,7 @@ async def ai_rag_query(
 
 
 @router.get("/rag/sources")
-async def ai_rag_sources(_auth: Dict[str, str] = Depends(require_current_user)):
+def ai_rag_sources(_auth: Dict[str, str] = Depends(require_current_user)):
     return {"sources": list_verified_sources()}
 
 
@@ -223,7 +228,7 @@ RAG_SAMPLE_QUESTIONS: List[str] = [
 
 
 @router.get("/rag/status")
-async def ai_rag_status(_auth: Dict[str, str] = Depends(require_current_user)):
+def ai_rag_status(_auth: Dict[str, str] = Depends(require_current_user)):
     """RAG system status & indexed corpus panel data (engine, chunk counts, organizations, sample questions)."""
     from backend.rag.vector_store import LocalVectorStore
 
@@ -265,7 +270,7 @@ async def ai_rag_status(_auth: Dict[str, str] = Depends(require_current_user)):
 
 
 @router.post("/copilot/chat")
-async def ai_copilot_chat(
+def ai_copilot_chat(
     request: AICopilotChatRequest,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
@@ -279,19 +284,17 @@ async def ai_copilot_chat(
 
 
 @router.post("/scenarios/converse")
-async def ai_scenario_converse(
+def ai_scenario_converse(
     request: AIScenarioConverseRequest,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
     da = UserDataAccess(auth["access_token"], auth["user_id"])
-    transactions = da.get_transactions()
-    profile = da.get_profile() or {}
-    goals = da.get_goals()
+    bundle = da.get_dashboard_bundle(limit=5000)
     return run_conversational_scenario(
         message=request.message,
-        transactions=transactions,
-        profile=profile,
-        goals=goals,
+        transactions=bundle["transactions"],
+        profile=bundle["profile"],
+        goals=bundle["goals"],
         override_baseline_income=request.baseline_income,
         override_baseline_expenses=request.baseline_expenses,
     )

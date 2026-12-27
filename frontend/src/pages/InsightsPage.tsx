@@ -32,6 +32,7 @@ import {
   YAxis,
 } from 'recharts';
 import { Badge, Card, PageHeader, ProgressBar } from '@/components/ui';
+import { EmeraldWalletCard, FrostedCard, PREMIUM_CHART_TOOLTIP } from '@/components/ui/fintech';
 import { SampleLedgerBanner } from '@/components/ai/SampleLedgerBanner';
 import {
   aiApi,
@@ -40,20 +41,13 @@ import {
   type InsightCardItem,
 } from '@/services/aiApi';
 import { formatCurrency, formatDate } from '@/utils';
+import { getConsistentCategoryColor } from '@/utils/categoryTheme';
 
 const EMERALD = 'var(--primary)';
 const NAVY = 'var(--text-primary)';
 const RED = 'var(--negative)';
 
-const chartTooltipStyle = {
-  contentStyle: {
-    backgroundColor: 'var(--card)',
-    border: '1px solid var(--card-border)',
-    borderRadius: '10px',
-    fontSize: '12px',
-    color: NAVY,
-  },
-};
+const chartTooltipStyle = PREMIUM_CHART_TOOLTIP;
 
 const compactInr = (v: number) => (Math.abs(v) >= 1000 ? `₹${(v / 1000).toFixed(0)}k` : `₹${v.toFixed(0)}`);
 
@@ -83,24 +77,38 @@ function SectionTitle({
 }
 
 export default function InsightsPage() {
-  const [data, setData] = useState<AIInsightsResponse | null>(null);
+  const initialCached = aiApi.getCachedInsights(false);
+  const [data, setData] = useState<AIInsightsResponse | null>(initialCached);
   const [backendHealth, setBackendHealth] = useState<BackendHealthResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialCached);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
 
-  const loadInsights = useCallback(async () => {
-    setLoading(true);
+  const loadInsights = useCallback(async (forceSpinner = false) => {
+    const cached = forceSpinner ? null : aiApi.getCachedInsights(false);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
-      const health = await aiApi.checkHealth().catch(() => null);
+      const [res, health] = await Promise.all([
+        aiApi.getInsights(false),
+        aiApi.checkHealth().catch(() => null),
+      ]);
       setBackendHealth(health);
-      const res = await aiApi.getInsights(false);
       setData(res);
     } catch (err) {
+      const health = await aiApi.checkHealth().catch(() => null);
+      setBackendHealth(health);
       setError(err instanceof Error ? err.message : 'Unable to load AI Insights from backend.');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
@@ -134,11 +142,11 @@ export default function InsightsPage() {
           subtitle="Evidence-backed insights, Scikit-learn expense forecasting, unusual spending alerts, and savings opportunities"
         />
         <button
-          onClick={loadInsights}
-          disabled={loading}
+          onClick={() => void loadInsights(false)}
+          disabled={loading || refreshing}
           className="btn-secondary text-xs flex items-center gap-2 self-start sm:self-auto"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading || refreshing ? 'animate-spin' : ''}`} />
           <span>Refresh Analysis</span>
         </button>
       </div>
@@ -179,32 +187,50 @@ export default function InsightsPage() {
         </div>
       ) : data ? (
         <>
-          {/* KPI strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            {[
-              { label: 'Recorded Income', value: formatCurrency(data.summary.recorded_income), icon: ArrowUpRight, tone: 'text-primary' },
-              { label: 'Recorded Expenses', value: formatCurrency(data.summary.recorded_expenses), icon: ArrowDownRight, tone: 'text-negative' },
-              {
-                label: 'Net Cash Flow',
-                value: formatCurrency(data.summary.net_cash_flow),
-                icon: Wallet,
-                tone: data.summary.net_cash_flow >= 0 ? 'text-primary' : 'text-negative',
-              },
-              {
-                label: 'Savings Rate',
-                value: `${data.summary.savings_rate.toFixed(1)}%`,
-                icon: PiggyBank,
-                tone: data.summary.savings_rate >= 20 ? 'text-primary' : 'text-amber-600',
-              },
-            ].map((k) => (
-              <Card key={k.label} className="p-4 border-l-4 border-l-primary">
-                <div className="flex items-center justify-between">
-                  <p className="text-[11px] font-semibold uppercase text-text-muted">{k.label}</p>
-                  <k.icon className={`w-4 h-4 ${k.tone}`} />
+          {/* Hero KPI Strip — Emerald Net Cash Flow Card + Frosted Savings Rate Card */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+            <EmeraldWalletCard
+              label="Ledger net cash flow"
+              statusLabel={data.summary.net_cash_flow >= 0 ? 'Surplus' : 'Deficit'}
+              statusTone={data.summary.net_cash_flow >= 0 ? 'positive' : 'negative'}
+              amount={data.summary.net_cash_flow}
+              signedAmount
+              subtitle="Verified figures powering your Scikit-learn ML forecast and anomaly engine"
+              metrics={[
+                { label: 'Recorded Income', value: formatCurrency(data.summary.recorded_income) },
+                { label: 'Recorded Expenses', value: formatCurrency(data.summary.recorded_expenses) },
+              ]}
+              className="lg:col-span-8"
+            />
+
+            <FrostedCard className="flex flex-col justify-between lg:col-span-4">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-text-secondary">
+                    Savings Rate
+                  </p>
+                  <PiggyBank className="w-4 h-4 text-primary" />
                 </div>
-                <p className={`text-xl font-bold mt-1 ${k.tone}`}>{k.value}</p>
-              </Card>
-            ))}
+                <p
+                  className={`mt-3 text-3xl font-bold tabular-nums tracking-tight ${
+                    data.summary.savings_rate >= 20
+                      ? 'text-positive'
+                      : data.summary.savings_rate < 0
+                        ? 'text-negative'
+                        : 'text-text-primary'
+                  }`}
+                >
+                  {data.summary.recorded_income > 0 ? `${data.summary.savings_rate.toFixed(1)}%` : '—'}
+                </p>
+              </div>
+              <p className="mt-4 border-t border-card-border pt-3 text-xs text-text-secondary">
+                {data.summary.recorded_income > 0
+                  ? data.summary.savings_rate >= 20
+                    ? 'Exceeding the 20% retention benchmark.'
+                    : 'Below the 20% target benchmark.'
+                  : 'Record inflows to compute savings rate.'}
+              </p>
+            </FrostedCard>
           </div>
 
           {/* 1. Transaction Cash-Flow & Category Insights */}
@@ -268,9 +294,9 @@ export default function InsightsPage() {
                               {...chartTooltipStyle}
                               formatter={(v: number | string) => (typeof v === 'number' ? formatCurrency(v) : v)}
                             />
-                            <Bar dataKey="current" name="This month" radius={[0, 6, 6, 0]}>
-                              {categoryMom.map((c, i) => (
-                                <Cell key={c.category} fill={i === 0 ? EMERALD : '#7FCDB5'} />
+                            <Bar dataKey="current" name="This month" radius={[2, 7, 7, 2]}>
+                              {categoryMom.map((c) => (
+                                <Cell key={c.category} fill={getConsistentCategoryColor(c.category)} fillOpacity={0.88} />
                               ))}
                             </Bar>
                           </BarChart>

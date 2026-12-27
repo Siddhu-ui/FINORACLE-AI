@@ -4,7 +4,7 @@ import {
   CheckCircle2,
   FlaskConical,
   FolderOpen,
-  Layers,
+  Layers, 
   Loader2,
   MessageSquare,
   Plus,
@@ -23,6 +23,7 @@ import {
   YAxis,
 } from 'recharts';
 import { Badge, Card, Modal, PageHeader } from '@/components/ui';
+import { PREMIUM_CHART_TOOLTIP } from '@/components/ui/fintech';
 import { formatCurrency, formatPercent, getCurrentMonth, getMonthRange } from '@/utils';
 import { profileService, scenarioService, transactionService } from '@/services/api';
 import { aiApi, type ConversationalScenarioResponse } from '@/services/aiApi';
@@ -49,15 +50,7 @@ const CONVERSATIONAL_EXAMPLES = [
   'What happens if I reduce ₹2,000 on food every month?',
 ];
 
-const chartTooltipStyle = {
-  contentStyle: {
-    backgroundColor: 'var(--card)',
-    border: '1px solid var(--card-border)',
-    borderRadius: '8px',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-  },
-};
+const chartTooltipStyle = PREMIUM_CHART_TOOLTIP;
 
 export default function ScenariosPage() {
   // Real user baseline hydrated from local SQLite backend (never hardcoded fake figures)
@@ -74,8 +67,10 @@ export default function ScenariosPage() {
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<ConversationalScenarioResponse | null>(null);
 
-  // Saved scenarios
-  const [savedScenarios, setSavedScenarios] = useState<Scenario[]>([]);
+  // Saved scenarios (hydrated from user-scoped cache for instant return visits)
+  const [savedScenarios, setSavedScenarios] = useState<Scenario[]>(
+    () => scenarioService.getCachedList() ?? []
+  );
   const [scenarioName, setScenarioName] = useState('Custom What-If Scenario');
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);

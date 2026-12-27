@@ -53,9 +53,17 @@ export function formatDate(
   return d.toLocaleDateString('en-IN', options);
 }
 
-/** Get today's date as ISO string (YYYY-MM-DD) */
+/** Format a local Date as YYYY-MM-DD without UTC timezone shift */
+export function toLocalDateString(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** Get today's date as local ISO string (YYYY-MM-DD) */
 export function getToday(): string {
-  return new Date().toISOString().split('T')[0];
+  return toLocalDateString(new Date());
 }
 
 /** Get current month as YYYY-MM */
@@ -64,14 +72,14 @@ export function getCurrentMonth(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
-/** Get month start and end dates */
+/** Get local month start and end dates (timezone-safe) */
 export function getMonthRange(yearMonth: string): { start: string; end: string } {
   const [year, month] = yearMonth.split('-').map(Number);
   const start = new Date(year, month - 1, 1);
   const end = new Date(year, month, 0);
   return {
-    start: start.toISOString().split('T')[0],
-    end: end.toISOString().split('T')[0],
+    start: toLocalDateString(start),
+    end: toLocalDateString(end),
   };
 }
 

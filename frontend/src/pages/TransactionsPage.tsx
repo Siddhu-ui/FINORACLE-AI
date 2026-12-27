@@ -1,5 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { motion } from 'framer-motion';
+import React, { Suspense, lazy, memo, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowDownRight,
@@ -14,7 +13,6 @@ import {
   Download,
   Edit2,
   FileText,
-  Layers,
   Loader2,
   PiggyBank,
   Plus,
@@ -22,10 +20,7 @@ import {
   Search,
   Sparkles,
   Trash2,
-  TrendingDown,
-  TrendingUp,
 } from 'lucide-react';
-import Papa from 'papaparse';
 import { budgetService, transactionService } from '@/services/api';
 import {
   aiApi,
@@ -33,7 +28,9 @@ import {
   type ClassifierEvaluationReport,
 } from '@/services/aiApi';
 import { Badge, Card, ConfirmDialog, EmptyState } from '@/components/ui';
+import { EmeraldWalletCard, FrostedCard } from '@/components/ui/fintech';
 import { formatCurrency, formatDate, getToday } from '@/utils';
+import { getCategoryMeta } from '@/utils/categoryTheme';
 import type {
   Budget,
   PaginatedResponse,
@@ -42,17 +39,45 @@ import type {
   Transaction,
 } from '@/types';
 import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '@/types';
-import { AddTransactionModal } from '@/components/modals/AddTransactionModal';
-import { StatementImportModal } from '@/components/modals/StatementImportModal';
 import { SampleLedgerBanner } from '@/components/ai/SampleLedgerBanner';
+
+const AddTransactionModal = lazy(() =>
+  import('@/components/modals/AddTransactionModal').then((m) => ({ default: m.AddTransactionModal }))
+);
+const StatementImportModal = lazy(() =>
+  import('@/components/modals/StatementImportModal').then((m) => ({ default: m.StatementImportModal }))
+);
+
+const ALL_FILTER_CATEGORIES = Array.from(new Set([...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES]));
 
 function pct(v: number | null | undefined): string {
   return v === null || v === undefined ? '—' : `${(v * 100).toFixed(1)}%`;
 }
 
-function MlEvaluationCard({ report }: { report: ClassifierEvaluationReport | null }) {
+const MlEvaluationCard = memo(function MlEvaluationCard() {
+  const [report, setReport] = useState<ClassifierEvaluationReport | null>(() =>
+    aiApi.getCachedClassifierEvaluation()
+  );
+  const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const [showMatrix, setShowMatrix] = useState(false);
+
+  useEffect(() => {
+    if (!open || report) return;
+    let active = true;
+    setFailed(false);
+    aiApi
+      .getClassifierEvaluation()
+      .then((result) => {
+        if (active) setReport(result);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, report]);
 
   return (
     <Card className="p-0 overflow-hidden border-card-border">
@@ -78,7 +103,9 @@ function MlEvaluationCard({ report }: { report: ClassifierEvaluationReport | nul
       {open && (
         <div className="px-4 pb-4 pt-1 space-y-4 border-t border-card-border/60">
           {!report ? (
-            <p className="text-xs text-text-secondary pt-3">Loading evaluation from the backend benchmark...</p>
+            <p className="text-xs text-text-secondary pt-3">
+              {failed ? 'Evaluation unavailable. Reopen to retry.' : 'Loading evaluation...'}
+            </p>
           ) : (
             <>
               <p className="text-[11px] text-text-secondary pt-3">
@@ -121,7 +148,9 @@ function MlEvaluationCard({ report }: { report: ClassifierEvaluationReport | nul
               <p className="text-[11px] text-text-secondary">
                 5-fold CV Macro-F1: {pct(report.ml_model.cv_5fold_macro_f1_mean)} ±{' '}
                 {pct(report.ml_model.cv_5fold_macro_f1_std)} · Improvement over baseline:{' '}
-                <strong className="text-primary">+{(report.improvement_over_baseline.macro_f1_delta * 100).toFixed(1)} pts</strong>{' '}
+                <strong className="text-primary">
+                  +{(report.improvement_over_baseline.macro_f1_delta * 100).toFixed(1)} pts
+                </strong>{' '}
                 Macro-F1
               </p>
 
@@ -205,19 +234,197 @@ function MlEvaluationCard({ report }: { report: ClassifierEvaluationReport | nul
       )}
     </Card>
   );
+});
+
+interface TransactionRowProps {
+  tx: Transaction;
+  pred?: BatchClassifyItemResult;
+  onEdit: (tx: Transaction) => void;
+  onDelete: (tx: Transaction) => void;
+  onRequestCorrection: (payload: {
+    tx: Transaction;
+    newCategory: string;
+    predicted?: string;
+    confidence?: number;
+  }) => void;
 }
+
+const TransactionRow = memo(function TransactionRow({
+  tx,
+  pred,
+  onEdit,
+  onDelete,
+  onRequestCorrection,
+}: TransactionRowProps) {
+  const differs = Boolean(
+    pred && pred.display_category.toLowerCase() !== tx.category.toLowerCase()
+  );
+
+  return (
+    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 hover:bg-card-hover transition-colors">
+      <div className="flex items-center gap-3.5 min-w-0">
+        <div
+          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+            tx.type === 'income' ? 'bg-positive/10 text-positive' : 'bg-negative/10 text-negative'
+          }`}
+        >
+          {tx.type === 'income' ? (
+            <ArrowUpRight className="w-4 h-4" />
+          ) : (
+            <ArrowDownRight className="w-4 h-4" />
+          )}
+        </div>
+        <div className="min-w-0 space-y-1">
+          <p className="text-xs sm:text-sm font-semibold text-text-primary truncate">
+            {tx.description}
+          </p>
+          <div className="text-[11px] text-text-muted flex items-center gap-1.5 flex-wrap">
+            <span className="inline-flex items-center gap-1.5 font-medium text-text-secondary">
+              <span
+                className="h-2 w-2 rounded-full shrink-0"
+                style={{ backgroundColor: getCategoryMeta(tx.category).color }}
+                aria-hidden="true"
+              />
+              {tx.category}
+            </span>
+            <span>•</span>
+            <span>{formatDate(tx.date, 'short')}</span>
+            {tx.payment_method && (
+              <>
+                <span>•</span>
+                <span>{tx.payment_method}</span>
+              </>
+            )}
+            {tx.is_sample && (
+              <span className="px-1.5 py-0.5 rounded-full bg-amber-100 border border-amber-200 text-[9px] font-bold uppercase text-amber-800">
+                Sample
+              </span>
+            )}
+            {pred && (
+              <span
+                className="inline-flex items-center gap-1.5 ml-1"
+                title={`Predicted by ${pred.model} (${pred.source}); alternatives: ${pred.top_alternatives
+                  .map((a) => `${a.display_category} ${Math.round(a.confidence * 100)}%`)
+                  .join(', ')}`}
+              >
+                <Badge variant={differs ? 'warning' : 'positive'}>
+                  ML: {pred.display_category} · {Math.round(pred.confidence * 100)}%
+                </Badge>
+                {differs && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRequestCorrection({
+                        tx,
+                        newCategory: pred.display_category,
+                        predicted: pred.display_category,
+                        confidence: pred.confidence,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline"
+                  >
+                    <Check className="w-3 h-3" /> Apply
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 pl-12 sm:pl-3">
+        {pred && (
+          <select
+            aria-label={`Correct category for ${tx.description}`}
+            defaultValue=""
+            onChange={(e) => {
+              if (!e.target.value) return;
+              onRequestCorrection({
+                tx,
+                newCategory: e.target.value,
+                predicted: pred.display_category,
+                confidence: pred.confidence,
+              });
+              e.target.value = '';
+            }}
+            className="text-[11px] bg-[var(--bg)] border border-card-border rounded-lg px-2 py-1 text-text-secondary"
+          >
+            <option value="">Correct...</option>
+            {ALL_FILTER_CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <span
+          className={`text-xs sm:text-sm font-bold tabular-nums ${
+            tx.type === 'income' ? 'text-positive' : 'text-negative'
+          }`}
+        >
+          {tx.type === 'income' ? '+' : '-'}
+          {formatCurrency(tx.amount)}
+        </span>
+
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => onEdit(tx)}
+            className="p-1.5 rounded-lg hover:bg-card text-text-muted hover:text-text-primary transition-colors"
+            title="Edit transaction"
+          >
+            <Edit2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => onDelete(tx)}
+            className="p-1.5 rounded-lg hover:bg-negative/10 text-text-muted hover:text-negative transition-colors"
+            title="Delete transaction"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const EMPTY_PAGE: PaginatedResponse<Transaction> = {
+  data: [],
+  total: 0,
+  page: 1,
+  per_page: 15,
+  total_pages: 0,
+};
 
 export default function TransactionsPage() {
   const navigate = useNavigate();
-  const [transactions, setTransactions] = useState<PaginatedResponse<Transaction>>({
-    data: [],
-    total: 0,
-    page: 1,
-    per_page: 15,
-    total_pages: 0,
-  });
-  const [activeBudget, setActiveBudget] = useState<Budget | null>(null);
-  const [loading, setLoading] = useState(true);
+
+  // Filters
+  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState('');
+  const [typeFilter, setTypeFilter] = useState<string>('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('');
+  const [page, setPage] = useState(1);
+
+  const activeFilterKey = `${page}|${typeFilter}|${categoryFilter}|${query}`;
+  const initialCached = useMemo(
+    () => transactionService.getCachedList({ page: 1, per_page: 15 }),
+    []
+  );
+
+  const [transactions, setTransactions] = useState<PaginatedResponse<Transaction>>(
+    initialCached ?? EMPTY_PAGE
+  );
+  // Tracks which exact filter key the displayed data & summary totals belong to (prevents stale totals)
+  const [loadedFilterKey, setLoadedFilterKey] = useState<string>(
+    initialCached ? '1|||' : ''
+  );
+  const [loading, setLoading] = useState(!initialCached);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [activeBudget, setActiveBudget] = useState<Budget | null>(
+    () => budgetService.getCachedList()?.[0] ?? null
+  );
 
   // Modals
   const [modalOpen, setModalOpen] = useState(false);
@@ -225,12 +432,6 @@ export default function TransactionsPage() {
   const [deleteTarget, setDeleteTarget] = useState<Transaction | null>(null);
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
-
-  // Filters
-  const [search, setSearch] = useState('');
-  const [typeFilter, setTypeFilter] = useState<string>('');
-  const [categoryFilter, setCategoryFilter] = useState<string>('');
-  const [page, setPage] = useState(1);
 
   // Statement PDF Import
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -250,82 +451,196 @@ export default function TransactionsPage() {
     predicted?: string;
     confidence?: number;
   } | null>(null);
-  const [evalReport, setEvalReport] = useState<ClassifierEvaluationReport | null>(null);
 
-  const loadTransactions = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [result, budgets] = await Promise.all([
-        transactionService.list({
-          page,
-          per_page: 15,
-          type: typeFilter || undefined,
-          category: categoryFilter || undefined,
-          search: search || undefined,
-        }),
-        budgetService.list().catch(() => [] as Budget[]),
-      ]);
-      setTransactions(result);
-      setActiveBudget(budgets.length > 0 ? budgets[0] : null);
-    } catch (err) {
-      console.error('Failed to load transactions:', err);
-    } finally {
-      setLoading(false);
+  const latestReqRef = useRef(0);
+  const txAbortRef = useRef<AbortController | null>(null);
+  const mlRunRef = useRef(0);
+  const mlAbortRef = useRef<AbortController | null>(null);
+  const autoTimerRef = useRef<number | undefined>(undefined);
+
+  // 250ms debounce for search input (never triggers premature empty-state flashes)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setQuery(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  // Load budget once on mount / ledger reset / import — never on filter changes
+  useEffect(() => {
+    let active = true;
+    const cachedBudgets = budgetService.getCachedList();
+    if (cachedBudgets) {
+      setActiveBudget(cachedBudgets[0] ?? null);
     }
-  }, [page, typeFilter, categoryFilter, search]);
+    budgetService
+      .list()
+      .then((budgets) => {
+        if (active) setActiveBudget(budgets[0] ?? null);
+      })
+      .catch(() => {
+        if (active) setActiveBudget(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [bannerRefreshKey]);
 
-  useEffect(() => {
-    loadTransactions();
-  }, [loadTransactions]);
-
-  // Per-transaction ML classification runs automatically for the visible page
-  useEffect(() => {
-    if (transactions.data.length > 0) {
-      void handleRunAiClassification();
-    } else {
-      setAiPredictions({});
+  const hydrateCachedPredictions = useCallback((rows: Transaction[]) => {
+    const map: Record<string, BatchClassifyItemResult> = {};
+    for (const tx of rows) {
+      const hit = aiApi.getCachedPrediction(tx.id, tx.description, tx.category);
+      if (hit) map[tx.id] = hit;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transactions.data]);
-
-  // ML model evaluation (TF-IDF + Logistic Regression vs rule baseline) loads once
-  useEffect(() => {
-    aiApi
-      .getClassifierEvaluation()
-      .then(setEvalReport)
-      .catch(() => {});
+    setAiPredictions(map);
+    return map;
   }, []);
 
-  async function handleRunAiClassification() {
-    if (transactions.data.length === 0) return;
-    setClassifying(true);
-    setAiMessage(null);
-    try {
-      const res = await aiApi.classifyBatch(
-        transactions.data.map((t) => ({
-          id: t.id,
-          description: t.description,
-          category: t.category,
-        }))
-      );
-      const map: Record<string, BatchClassifyItemResult> = {};
-      res.predictions.forEach((p) => {
-        if (p.id) map[p.id] = p;
-      });
-      setAiPredictions(map);
-      setAiMessage(
-        `Classified ${res.predictions.length} transaction(s) with TF-IDF + Logistic Regression (${res.user_corrections_applied} saved correction(s) applied).`
-      );
-    } catch (err) {
-      setAiMessage(
-        err instanceof Error
-          ? `AI classification unavailable: ${err.message}`
-          : 'AI classification unavailable.'
-      );
-    } finally {
+  const loadTransactions = useCallback(
+    async (opts?: { forceFresh?: boolean }) => {
+      const reqId = ++latestReqRef.current;
+      // Cancel any superseded transaction or ML requests immediately
+      txAbortRef.current?.abort();
+      mlAbortRef.current?.abort();
+      window.clearTimeout(autoTimerRef.current);
+      ++mlRunRef.current;
       setClassifying(false);
-    }
-  }
+
+      const queryParams = {
+        page,
+        per_page: 15,
+        type: typeFilter || undefined,
+        category: categoryFilter || undefined,
+        search: query || undefined,
+      };
+      const targetKey = `${page}|${typeFilter}|${categoryFilter}|${query}`;
+      const cached = opts?.forceFresh ? null : transactionService.getCachedList(queryParams);
+
+      if (cached) {
+        // Instant switch from user-scoped filter cache; silently revalidate in background
+        setTransactions(cached);
+        setLoadedFilterKey(targetKey);
+        hydrateCachedPredictions(cached.data);
+        setLoading(false);
+        setRefreshing(true);
+      } else {
+        // Never show previous filter's totals under a newly selected filter
+        setLoadedFilterKey('');
+        setLoading(true);
+        setRefreshing(false);
+        setAiPredictions({});
+      }
+
+      const controller = new AbortController();
+      txAbortRef.current = controller;
+
+      try {
+        const result = await transactionService.list(queryParams, { signal: controller.signal });
+        if (reqId !== latestReqRef.current) return;
+        setTransactions(result);
+        setLoadedFilterKey(targetKey);
+        hydrateCachedPredictions(result.data);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        console.error('Failed to load transactions:', err);
+      } finally {
+        if (reqId === latestReqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [page, typeFilter, categoryFilter, query, hydrateCachedPredictions]
+  );
+
+  useEffect(() => {
+    void loadTransactions();
+    return () => {
+      txAbortRef.current?.abort();
+      mlAbortRef.current?.abort();
+      window.clearTimeout(autoTimerRef.current);
+    };
+  }, [loadTransactions]);
+
+  const runAiClassification = useCallback(
+    async (forceAll = false) => {
+      if (transactions.data.length === 0) return;
+      window.clearTimeout(autoTimerRef.current);
+
+      // Avoid reclassifying unchanged transactions unless explicitly requested via button
+      const toClassify = forceAll
+        ? transactions.data
+        : transactions.data.filter(
+            (tx) => !aiApi.getCachedPrediction(tx.id, tx.description, tx.category)
+          );
+
+      if (toClassify.length === 0) {
+        hydrateCachedPredictions(transactions.data);
+        return;
+      }
+
+      mlAbortRef.current?.abort();
+      const controller = new AbortController();
+      mlAbortRef.current = controller;
+      const runId = ++mlRunRef.current;
+
+      setClassifying(true);
+      if (forceAll) setAiMessage(null);
+
+      try {
+        const res = await aiApi.classifyBatch(
+          toClassify.map((t) => ({
+            id: t.id,
+            description: t.description,
+            category: t.category,
+          })),
+          { signal: controller.signal }
+        );
+        if (runId !== mlRunRef.current) return;
+
+        aiApi.cachePredictions(
+          toClassify.map((t) => ({ id: t.id, description: t.description, category: t.category })),
+          res.predictions
+        );
+
+        setAiPredictions((prev) => {
+          const next = { ...prev };
+          res.predictions.forEach((p) => {
+            if (p.id) next[p.id] = p;
+          });
+          return next;
+        });
+
+        setAiMessage(
+          `Classified ${res.predictions.length} transaction(s) with TF-IDF + Logistic Regression (${res.user_corrections_applied} saved correction(s) applied).`
+        );
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (runId !== mlRunRef.current) return;
+        setAiMessage(
+          err instanceof Error
+            ? `AI classification unavailable: ${err.message}`
+            : 'AI classification unavailable.'
+        );
+      } finally {
+        if (runId === mlRunRef.current) setClassifying(false);
+      }
+    },
+    [transactions.data, hydrateCachedPredictions]
+  );
+
+  // Non-blocking background ML classification for unclassified rows on the active page only
+  useEffect(() => {
+    if (loading || loadedFilterKey !== activeFilterKey || transactions.data.length === 0) return;
+    const hasUnclassified = transactions.data.some(
+      (tx) => !aiApi.getCachedPrediction(tx.id, tx.description, tx.category)
+    );
+    if (!hasUnclassified) return;
+    autoTimerRef.current = window.setTimeout(() => {
+      void runAiClassification(false);
+    }, 300);
+    return () => window.clearTimeout(autoTimerRef.current);
+  }, [transactions.data, loading, loadedFilterKey, activeFilterKey, runAiClassification]);
 
   async function handleConfirmCorrection() {
     if (!pendingCorrection) return;
@@ -342,31 +657,34 @@ export default function TransactionsPage() {
       setAiMessage(
         `Saved correction for "${tx.description}" → ${newCategory}. Future classifications will prioritize your feedback.`
       );
-      await loadTransactions();
+      await loadTransactions({ forceFresh: true });
     } catch {
-      // Fallback to direct transaction update if AI feedback endpoint is unavailable
       await transactionService.update(tx.id, { category: newCategory });
       setPendingCorrection(null);
-      await loadTransactions();
+      await loadTransactions({ forceFresh: true });
     }
   }
 
-  function openAdd() {
+  const openAdd = useCallback(() => {
     setEditingTxn(null);
     setModalOpen(true);
-  }
+  }, []);
 
-  function openEdit(txn: Transaction) {
+  const openEdit = useCallback((txn: Transaction) => {
     setEditingTxn(txn);
     setModalOpen(true);
-  }
+  }, []);
+
+  const onDeleteRequest = useCallback((txn: Transaction) => {
+    setDeleteTarget(txn);
+  }, []);
 
   async function onDeleteConfirm() {
     if (!deleteTarget) return;
     try {
       await transactionService.delete(deleteTarget.id);
       setDeleteTarget(null);
-      await loadTransactions();
+      await loadTransactions({ forceFresh: true });
     } catch (err) {
       console.error('Delete error:', err);
     }
@@ -382,7 +700,7 @@ export default function TransactionsPage() {
       setAiPredictions({});
       setPage(1);
       setBannerRefreshKey((k) => k + 1);
-      await loadTransactions();
+      await loadTransactions({ forceFresh: true });
     } catch (err) {
       console.error('Reset ledger error:', err);
     } finally {
@@ -390,7 +708,8 @@ export default function TransactionsPage() {
     }
   }
 
-  function exportCSV() {
+  async function exportCSV() {
+    const Papa = (await import('papaparse')).default;
     const csvData = transactions.data.map((t) => ({
       Date: t.date,
       Type: t.type,
@@ -413,10 +732,11 @@ export default function TransactionsPage() {
     setImportBanner({ result, period: parsed.statement_period });
     setPage(1);
     setBannerRefreshKey((k) => k + 1);
-    void loadTransactions();
+    void loadTransactions({ forceFresh: true });
   }
 
-  // Full-ledger (all matching transactions) totals returned by backend; falls back to page sum if absent
+  // Only show summary totals that strictly match the active filter key (zero stale filter bleed)
+  const summaryMatchesFilter = loadedFilterKey === activeFilterKey;
   const totalInflows =
     transactions.summary?.total_income ??
     transactions.data.filter((t) => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
@@ -430,9 +750,8 @@ export default function TransactionsPage() {
     transactions.summary?.income_count ?? transactions.data.filter((t) => t.type === 'income').length;
   const expenseCount =
     transactions.summary?.expense_count ?? transactions.data.filter((t) => t.type === 'expense').length;
-  const isFiltered = Boolean(search || typeFilter || categoryFilter);
+  const isFiltered = Boolean(query || typeFilter || categoryFilter);
   const scopeLabel = isFiltered ? 'Filtered' : `All ${transactions.total}`;
-  const allFilterCategories = Array.from(new Set([...INCOME_CATEGORIES, ...EXPENSE_CATEGORIES]));
 
   return (
     <div className="space-y-6 min-w-0 w-full">
@@ -450,7 +769,7 @@ export default function TransactionsPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleRunAiClassification}
+            onClick={() => void runAiClassification(true)}
             disabled={classifying || transactions.data.length === 0}
             className="btn-secondary text-xs flex items-center gap-1.5 py-2 px-3"
           >
@@ -472,7 +791,7 @@ export default function TransactionsPage() {
           </button>
 
           <button
-            onClick={exportCSV}
+            onClick={() => void exportCSV()}
             className="btn-secondary text-xs flex items-center gap-1.5 py-2 px-3"
             disabled={transactions.data.length === 0}
           >
@@ -488,7 +807,7 @@ export default function TransactionsPage() {
             <span>Add Transaction</span>
           </button>
 
-          {transactions.total > 0 && (
+          {summaryMatchesFilter && transactions.total > 0 && (
             <button
               type="button"
               onClick={() => setResetDialogOpen(true)}
@@ -506,8 +825,9 @@ export default function TransactionsPage() {
         key={bannerRefreshKey}
         onUploadStatement={() => setImportModalOpen(true)}
         onChanged={() => {
+          setBannerRefreshKey((k) => k + 1);
           setPage(1);
-          loadTransactions();
+          void loadTransactions({ forceFresh: true });
         }}
       />
 
@@ -573,7 +893,7 @@ export default function TransactionsPage() {
         </div>
       )}
 
-      {/* ML classification status */}
+      {/* ML classification status (non-blocking localized banner) */}
       {(aiMessage || classifying) && (
         <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-card border border-card-border border-l-4 border-l-primary text-xs text-text-primary">
           {classifying ? (
@@ -581,83 +901,64 @@ export default function TransactionsPage() {
           ) : (
             <Sparkles className="w-3.5 h-3.5 text-primary shrink-0" />
           )}
-          <span>{classifying ? 'Running TF-IDF + Logistic Regression on this page...' : aiMessage}</span>
+          <span>{classifying ? 'Running TF-IDF + Logistic Regression on unclassified rows...' : aiMessage}</span>
         </div>
       )}
 
-      {/* Collapsible ML Model Evaluation */}
-      <MlEvaluationCard report={evalReport} />
+      {/* Collapsible ML Model Evaluation (lazy-fetched on expand only) */}
+      <MlEvaluationCard />
 
-      {/* Final Calculated Summary Cards (Full Ledger / Filtered Total + Active Budget) */}
-      {transactions.total > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <Card className="p-3.5 border-card-border flex items-center justify-between">
-            <div>
-              <p className="text-[11px] font-medium text-text-muted uppercase">
-                Total Received ({scopeLabel})
-              </p>
-              <p className="text-lg font-bold text-positive tabular-nums">{formatCurrency(totalInflows)}</p>
-              <p className="text-[11px] text-text-muted mt-0.5">{incomeCount} inflow transaction(s)</p>
-            </div>
-            <div className="w-8 h-8 rounded-lg bg-positive/10 text-positive flex items-center justify-center shrink-0">
-              <TrendingUp className="w-4 h-4" />
-            </div>
-          </Card>
+      {/* Final Calculated Summary Strip — Emerald Ledger Card + Frosted Monthly Budget Card */}
+      {!summaryMatchesFilter ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          <div className="skeleton h-[196px] rounded-2xl lg:col-span-8" />
+          <div className="skeleton h-[196px] rounded-2xl lg:col-span-4" />
+        </div>
+      ) : transactions.total > 0 ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          <EmeraldWalletCard
+            label={`Final calculated net (${scopeLabel})`}
+            statusLabel={netBalance >= 0 ? 'Net Surplus' : 'Net Deficit'}
+            statusTone={netBalance >= 0 ? 'positive' : 'negative'}
+            amount={netBalance}
+            signedAmount
+            subtitle={`${incomeCount} inflow(s) · ${expenseCount} expense(s) across ${transactions.total} record(s)`}
+            metrics={[
+              { label: `Received (${scopeLabel})`, value: formatCurrency(totalInflows) },
+              { label: `Expenses (${scopeLabel})`, value: formatCurrency(totalOutflows) },
+            ]}
+            className="lg:col-span-8"
+          />
 
-          <Card className="p-3.5 border-card-border flex items-center justify-between">
-            <div>
-              <p className="text-[11px] font-medium text-text-muted uppercase">
-                Total Expenses ({scopeLabel})
-              </p>
-              <p className="text-lg font-bold text-negative tabular-nums">{formatCurrency(totalOutflows)}</p>
-              <p className="text-[11px] text-text-muted mt-0.5">{expenseCount} expense transaction(s)</p>
-            </div>
-            <div className="w-8 h-8 rounded-lg bg-negative/10 text-negative flex items-center justify-center shrink-0">
-              <TrendingDown className="w-4 h-4" />
-            </div>
-          </Card>
-
-          <Card className="p-3.5 border-card-border flex items-center justify-between">
-            <div>
-              <p className="text-[11px] font-medium text-text-muted uppercase">Final Calculated Net</p>
-              <p
-                className={`text-lg font-bold tabular-nums ${
-                  netBalance >= 0 ? 'text-positive' : 'text-negative'
-                }`}
-              >
-                {netBalance >= 0 ? '+' : ''}
-                {formatCurrency(netBalance)}
-              </p>
-              <p className="text-[11px] text-text-muted mt-0.5">
-                {netBalance >= 0 ? 'Net surplus' : 'Net deficit'} across {transactions.total} records
-              </p>
-            </div>
-            <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
-              <Layers className="w-4 h-4" />
-            </div>
-          </Card>
-
-          <Card
-            className="p-3.5 border-card-border flex items-center justify-between hover:border-primary/50 transition-colors"
+          <FrostedCard
+            interactive
             onClick={() => navigate('/budgets')}
+            className="flex flex-col justify-between lg:col-span-4"
           >
             <div>
-              <p className="text-[11px] font-medium text-text-muted uppercase">Monthly Budget Plan</p>
-              <p className="text-lg font-bold text-primary tabular-nums">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-text-secondary">
+                  Monthly Budget Plan
+                </p>
+                <div className="w-8 h-8 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                  <PiggyBank className="w-4 h-4" />
+                </div>
+              </div>
+              <p className="mt-2.5 text-2xl font-bold text-primary tabular-nums">
                 {activeBudget ? `${formatCurrency(activeBudget.total_limit)}/mo` : 'Not set'}
               </p>
-              <p className="text-[11px] text-text-muted mt-0.5">
+              <p className="text-xs text-text-secondary mt-1.5">
                 {activeBudget
-                  ? `${activeBudget.categories.length} category caps · View budget`
-                  : 'Import PDF to auto-generate'}
+                  ? `${activeBudget.categories.length} category caps configured`
+                  : 'Import a Statement PDF or open Budgets to configure caps.'}
               </p>
             </div>
-            <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
-              <PiggyBank className="w-4 h-4" />
+            <div className="mt-4 border-t border-card-border pt-3 text-xs font-semibold text-primary">
+              {activeBudget ? 'Open Budget Management →' : 'Create Budget →'}
             </div>
-          </Card>
+          </FrostedCard>
         </div>
-      )}
+      ) : null}
 
       {/* Filter Bar */}
       <Card className="p-3.5 border-card-border">
@@ -674,6 +975,9 @@ export default function TransactionsPage() {
               }}
               className="input-field pl-9 text-xs"
             />
+            {refreshing && (
+              <Loader2 className="absolute right-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 animate-spin text-primary" />
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 bg-card border border-card-border rounded-xl p-1 text-xs">
@@ -709,7 +1013,7 @@ export default function TransactionsPage() {
               className="select-field text-xs"
             >
               <option value="">All Categories</option>
-              {allFilterCategories.map((cat) => (
+              {ALL_FILTER_CATEGORIES.map((cat) => (
                 <option key={cat} value={cat}>
                   {cat}
                 </option>
@@ -738,14 +1042,14 @@ export default function TransactionsPage() {
       ) : transactions.data.length === 0 ? (
         <EmptyState
           icon={FileText}
-          title={search || typeFilter || categoryFilter ? 'No matching records found' : 'No transactions recorded yet'}
+          title={query || typeFilter || categoryFilter ? 'No matching records found' : 'No transactions recorded yet'}
           description={
-            search || typeFilter || categoryFilter
+            query || typeFilter || categoryFilter
               ? 'Try adjusting your search query or filters to find specific entries.'
               : 'Import your Google Pay or bank statement PDF to automatically calculate expenses, totals, and your monthly budget.'
           }
           action={
-            search || typeFilter || categoryFilter
+            query || typeFilter || categoryFilter
               ? { label: 'Record Transaction', onClick: openAdd }
               : { label: 'Import Statement PDF', onClick: () => setImportModalOpen(true) }
           }
@@ -753,138 +1057,16 @@ export default function TransactionsPage() {
       ) : (
         <Card className="p-0 overflow-hidden border-card-border">
           <div className="divide-y divide-card-border/60">
-            {transactions.data.map((tx) => {
-              const pred = aiPredictions[tx.id];
-              const differs =
-                pred && pred.display_category.toLowerCase() !== tx.category.toLowerCase();
-
-              return (
-                <motion.div
-                  key={tx.id}
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 hover:bg-card-hover transition-colors"
-                >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                        tx.type === 'income'
-                          ? 'bg-positive/10 text-positive'
-                          : 'bg-negative/10 text-negative'
-                      }`}
-                    >
-                      {tx.type === 'income' ? (
-                        <ArrowUpRight className="w-4 h-4" />
-                      ) : (
-                        <ArrowDownRight className="w-4 h-4" />
-                      )}
-                    </div>
-                    <div className="min-w-0 space-y-1">
-                      <p className="text-xs sm:text-sm font-semibold text-text-primary truncate">
-                        {tx.description}
-                      </p>
-                      <div className="text-[11px] text-text-muted flex items-center gap-1.5 flex-wrap">
-                        <span className="font-medium text-text-secondary">{tx.category}</span>
-                        <span>•</span>
-                        <span>{formatDate(tx.date, 'short')}</span>
-                        {tx.payment_method && (
-                          <>
-                            <span>•</span>
-                            <span>{tx.payment_method}</span>
-                          </>
-                        )}
-                        {tx.is_sample && (
-                          <span className="px-1.5 py-0.5 rounded-full bg-amber-100 border border-amber-200 text-[9px] font-bold uppercase text-amber-800">
-                            Sample
-                          </span>
-                        )}
-                        {pred && (
-                          <span
-                            className="inline-flex items-center gap-1.5 ml-1"
-                            title={`Predicted by ${pred.model} (${pred.source}); alternatives: ${pred.top_alternatives
-                              .map((a) => `${a.display_category} ${Math.round(a.confidence * 100)}%`)
-                              .join(', ')}`}
-                          >
-                            <Badge variant={differs ? 'warning' : 'positive'}>
-                              ML: {pred.display_category} · {Math.round(pred.confidence * 100)}%
-                            </Badge>
-                            {differs && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setPendingCorrection({
-                                    tx,
-                                    newCategory: pred.display_category,
-                                    predicted: pred.display_category,
-                                    confidence: pred.confidence,
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline"
-                              >
-                                <Check className="w-3 h-3" /> Apply
-                              </button>
-                            )}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0 pl-12 sm:pl-3">
-                    {pred && (
-                      <select
-                        aria-label={`Correct category for ${tx.description}`}
-                        defaultValue=""
-                        onChange={(e) => {
-                          if (!e.target.value) return;
-                          setPendingCorrection({
-                            tx,
-                            newCategory: e.target.value,
-                            predicted: pred.display_category,
-                            confidence: pred.confidence,
-                          });
-                          e.target.value = '';
-                        }}
-                        className="text-[11px] bg-[var(--bg)] border border-card-border rounded-lg px-2 py-1 text-text-secondary"
-                      >
-                        <option value="">Correct...</option>
-                        {allFilterCategories.map((c) => (
-                          <option key={c} value={c}>
-                            {c}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-
-                    <span
-                      className={`text-xs sm:text-sm font-bold ${
-                        tx.type === 'income' ? 'text-positive' : 'text-negative'
-                      }`}
-                    >
-                      {tx.type === 'income' ? '+' : '-'}
-                      {formatCurrency(tx.amount)}
-                    </span>
-
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => openEdit(tx)}
-                        className="p-1.5 rounded-lg hover:bg-card text-text-muted hover:text-text-primary transition-colors"
-                        title="Edit transaction"
-                      >
-                        <Edit2 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        onClick={() => setDeleteTarget(tx)}
-                        className="p-1.5 rounded-lg hover:bg-negative/10 text-text-muted hover:text-negative transition-colors"
-                        title="Delete transaction"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                </motion.div>
-              );
-            })}
+            {transactions.data.map((tx) => (
+              <TransactionRow
+                key={tx.id}
+                tx={tx}
+                pred={aiPredictions[tx.id]}
+                onEdit={openEdit}
+                onDelete={onDeleteRequest}
+                onRequestCorrection={setPendingCorrection}
+              />
+            ))}
           </div>
 
           {transactions.total_pages > 1 && (
@@ -917,19 +1099,27 @@ export default function TransactionsPage() {
         </Card>
       )}
 
-      {/* Statement PDF Import & Budget Calculation Modal */}
-      <StatementImportModal
-        isOpen={importModalOpen}
-        onClose={() => setImportModalOpen(false)}
-        onImported={handleStatementImported}
-      />
+      {/* Lazy-loaded Modals (zero bundle/render cost when closed) */}
+      {importModalOpen && (
+        <Suspense fallback={null}>
+          <StatementImportModal
+            isOpen={importModalOpen}
+            onClose={() => setImportModalOpen(false)}
+            onImported={handleStatementImported}
+          />
+        </Suspense>
+      )}
 
-      <AddTransactionModal
-        isOpen={modalOpen}
-        onClose={() => setModalOpen(false)}
-        onSaved={() => loadTransactions()}
-        initialTransaction={editingTxn}
-      />
+      {modalOpen && (
+        <Suspense fallback={null}>
+          <AddTransactionModal
+            isOpen={modalOpen}
+            onClose={() => setModalOpen(false)}
+            onSaved={() => void loadTransactions({ forceFresh: true })}
+            initialTransaction={editingTxn}
+          />
+        </Suspense>
+      )}
 
       {/* Explicit User Confirmation Dialog for AI Category Correction */}
       <ConfirmDialog

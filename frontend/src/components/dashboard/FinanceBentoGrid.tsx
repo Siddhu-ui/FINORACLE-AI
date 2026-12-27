@@ -22,13 +22,18 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
-  Eye,
-  EyeOff,
   Pencil,
   X,
 } from 'lucide-react';
-import { Card, ProgressBar } from '@/components/ui';
+import { ProgressBar } from '@/components/ui';
+import {
+  ChartContainer,
+  EmeraldWalletCard,
+  FrostedCard,
+  PREMIUM_CHART_TOOLTIP,
+} from '@/components/ui/fintech';
 import { formatCurrency, formatDate, formatPercent } from '@/utils';
+import { getConsistentCategoryColor } from '@/utils/categoryTheme';
 import { computeSavingsAnalytics, getCashFlowStatus } from '@/utils/dashboardAnalytics';
 import type { DashboardData } from '@/types';
 
@@ -46,17 +51,6 @@ type FinanceBentoGridProps = {
   onOpenBudgets: () => void;
   onOpenGoals: () => void;
   onConfigureIncome: () => void;
-};
-
-const tooltipStyle = {
-  contentStyle: {
-    background: 'var(--card)',
-    border: '1px solid var(--card-border)',
-    borderRadius: '8px',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-  },
-  labelStyle: { color: 'var(--text-secondary)' },
 };
 
 function formatAxisInr(value: number): string {
@@ -104,7 +98,17 @@ export function FinanceBentoGrid({
   }, [effectiveTarget]);
 
   const isWeekly = data.income_vs_expenses_granularity === 'weekly';
-  const topCategories = data.spending_by_category.slice(0, 7);
+
+  // Ensure consistent category colors across donut and category bar chart
+  const coloredCategories = useMemo(
+    () =>
+      data.spending_by_category.map((item) => ({
+        ...item,
+        color: getConsistentCategoryColor(item.category),
+      })),
+    [data.spending_by_category]
+  );
+  const topCategories = coloredCategories.slice(0, 7);
 
   const cashFlowStatus = useMemo(() => getCashFlowStatus(data), [data]);
   const savingsSummary = useMemo(
@@ -147,125 +151,39 @@ export function FinanceBentoGrid({
         ? 'text-negative'
         : 'text-text-primary';
 
-  const cashFlowStatusPillClass =
-    cashFlowStatus.tone === 'positive'
-      ? 'bg-emerald-300/20 text-emerald-50 border-emerald-200/30'
-      : cashFlowStatus.tone === 'negative'
-        ? 'bg-rose-400/25 text-rose-50 border-rose-200/35'
-        : cashFlowStatus.tone === 'warning'
-          ? 'bg-amber-300/25 text-amber-50 border-amber-200/35'
-          : 'bg-white/15 text-white/90 border-white/20';
-
   return (
     <div className="space-y-4 min-w-0 w-full" role="region" aria-label="Financial overview">
-      {/* Row 1: Compact, balanced hero strip (Virtual Banking Card + Clean Savings Card + Preserved Spending Allocation) */}
+      {/* Row 1: Hero strip — Emerald Virtual Banking Card + Frosted Savings Card + Preserved Spending Allocation */}
       <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-12 items-stretch">
-        {/* 1. Net Cash Flow — Premium Emerald-Gradient Virtual Banking Card */}
-        <div
-          onClick={() => onExploreCashFlow?.()}
-          className="group relative flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl border border-emerald-400/25 bg-gradient-to-br from-[#0B6E4F] via-[#159B72] to-[#0A4D3B] p-5 text-white shadow-[0_12px_32px_rgba(13,122,89,0.22)] transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[0_16px_38px_rgba(13,122,89,0.28)] md:col-span-2 xl:col-span-5 cursor-pointer"
-        >
-          {/* Subtle geometric card pattern (Apple Wallet / Revolut / CRED inspired) */}
-          <svg
-            aria-hidden="true"
-            className="pointer-events-none absolute -right-10 -top-12 h-56 w-56 text-white/[0.08]"
-            viewBox="0 0 220 220"
-            fill="none"
-          >
-            <circle cx="130" cy="90" r="88" stroke="currentColor" strokeWidth="1.25" />
-            <circle cx="130" cy="90" r="62" stroke="currentColor" strokeWidth="1" />
-            <circle cx="130" cy="90" r="36" stroke="currentColor" strokeWidth="1" />
-            <path d="M12 180 L208 24" stroke="currentColor" strokeWidth="0.9" strokeDasharray="4 6" />
-          </svg>
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute -bottom-16 -left-12 h-44 w-44 rounded-full bg-emerald-300/15 blur-2xl"
-          />
+        <EmeraldWalletCard
+          label="Net cash flow"
+          statusLabel={cashFlowStatus.label}
+          statusTone={cashFlowStatus.tone}
+          amount={data.net_cash_flow}
+          signedAmount
+          subtitle={`Recorded income minus expenses · ${periodLabel}${
+            typeof data.period_transaction_count === 'number' && data.period_transaction_count > 0
+              ? ` (${data.period_transaction_count} txns)`
+              : ''
+          }`}
+          metrics={[
+            { label: 'Income', value: formatCurrency(data.total_income) },
+            { label: 'Expenses', value: formatCurrency(data.total_expenses) },
+          ]}
+          actionLabel="Explore Details"
+          onAction={onExploreCashFlow}
+          hideBalances={hideBalances}
+          onToggleHideBalances={onToggleHideBalances}
+          className="md:col-span-2 xl:col-span-5"
+        />
 
-          {/* Top Bar: Label, Status & Visibility Toggle */}
-          <div className="relative z-10 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-emerald-100/90">
-                Net cash flow
-              </p>
-              <span
-                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide ${cashFlowStatusPillClass}`}
-              >
-                {cashFlowStatus.label}
-              </span>
-            </div>
-
-            {onToggleHideBalances && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleHideBalances();
-                }}
-                aria-label={hideBalances ? 'Show balances' : 'Hide balances'}
-                title={hideBalances ? 'Show balances' : 'Hide balances'}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/12 text-emerald-50 backdrop-blur-sm transition-colors hover:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-              >
-                {hideBalances ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
-            )}
-          </div>
-
-          {/* Center Hero Figure */}
-          <div className="relative z-10 my-4">
-            <p className="text-3xl font-bold tracking-tight tabular-nums text-white sm:text-[34px]">
-              {mask(`${data.net_cash_flow >= 0 ? '+' : ''}${formatCurrency(data.net_cash_flow)}`)}
-            </p>
-            <p className="mt-1 text-xs text-emerald-50/80">
-              Recorded income minus expenses · {periodLabel}
-              {typeof data.period_transaction_count === 'number' && data.period_transaction_count > 0
-                ? ` (${data.period_transaction_count} txns)`
-                : ''}
-            </p>
-          </div>
-
-          {/* Bottom Split: Income / Expenses + Explore Details CTA */}
-          <div className="relative z-10 flex flex-wrap items-end justify-between gap-3 border-t border-white/15 pt-3.5">
-            <div className="flex items-center gap-5 sm:gap-6">
-              <div>
-                <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-100/75">
-                  Income
-                </p>
-                <p className="mt-0.5 text-sm font-semibold tabular-nums text-white">
-                  {mask(formatCurrency(data.total_income))}
-                </p>
-              </div>
-              <div className="h-7 w-px bg-white/15" aria-hidden="true" />
-              <div>
-                <p className="text-[10px] font-medium uppercase tracking-wider text-emerald-100/75">
-                  Expenses
-                </p>
-                <p className="mt-0.5 text-sm font-semibold tabular-nums text-white">
-                  {mask(formatCurrency(data.total_expenses))}
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onExploreCashFlow?.();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-white/15 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-sm transition-all hover:bg-white/25 group-hover:translate-x-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
-            >
-              <span>Explore Details</span>
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-
-        {/* 2. Savings Rate — Clean Minimalist White Financial Card */}
-        <Card
-          className="group relative flex min-w-0 flex-col justify-between p-5 transition-all duration-200 hover:border-primary/50 hover:shadow-md md:col-span-1 xl:col-span-3 cursor-pointer"
+        {/* 2. Savings Rate — Clean Frosted White Financial Card */}
+        <FrostedCard
+          interactive={!editingTarget}
           onClick={() => {
             if (!editingTarget) onViewSavings?.();
           }}
+          className="group flex flex-col justify-between md:col-span-1 xl:col-span-3"
         >
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -372,34 +290,35 @@ export function FinanceBentoGrid({
               <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
             </button>
           </div>
-        </Card>
+        </FrostedCard>
 
-        {/* 3. Spending Allocation — Preserved Compact Card (aligned height with Hero & Savings cards) */}
-        <Card className="flex min-w-0 flex-col justify-between p-5 md:col-span-1 xl:col-span-4">
+        {/* 3. Spending Allocation — Preserved Compact Frosted Card */}
+        <FrostedCard className="flex flex-col justify-between md:col-span-1 xl:col-span-4">
           <TileHeading title="Spending allocation" subtitle="Recorded expenses by category" />
-          {data.spending_by_category.length ? (
+          {coloredCategories.length ? (
             <div className="flex min-w-0 items-center gap-4">
               <div
                 className="h-32 w-32 shrink-0"
                 role="img"
-                aria-label={`Spending allocation across ${data.spending_by_category.length} categories`}
+                aria-label={`Spending allocation across ${coloredCategories.length} categories`}
               >
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
                     <Pie
-                      data={data.spending_by_category}
+                      data={coloredCategories}
                       dataKey="amount"
                       nameKey="category"
                       innerRadius={38}
                       outerRadius={58}
-                      paddingAngle={2}
+                      paddingAngle={2.5}
+                      stroke="none"
                       isAnimationActive={false}
                     >
-                      {data.spending_by_category.map((item) => (
+                      {coloredCategories.map((item) => (
                         <Cell key={item.category} fill={item.color} />
                       ))}
                     </Pie>
-                    <Tooltip {...tooltipStyle} formatter={(value: number) => formatCurrency(value)} />
+                    <Tooltip {...PREMIUM_CHART_TOOLTIP} formatter={(value: number) => formatCurrency(value)} />
                   </PieChart>
                 </ResponsiveContainer>
               </div>
@@ -407,7 +326,7 @@ export function FinanceBentoGrid({
                 className="max-h-36 w-full min-w-0 space-y-1.5 overflow-y-auto pr-1"
                 aria-label="Spending categories"
               >
-                {data.spending_by_category.map((item) => (
+                {coloredCategories.map((item) => (
                   <li key={item.category} className="flex items-center justify-between gap-2 text-xs">
                     <span className="flex min-w-0 items-center gap-2 text-text-secondary">
                       <span
@@ -436,28 +355,38 @@ export function FinanceBentoGrid({
               </button>
             </div>
           )}
-        </Card>
+        </FrostedCard>
       </div>
 
-      {/* Existing Analytics & Ledger Bento Grid (Preserved, zero extra charts added) */}
+      {/* Upgraded Recharts & Ledger Bento Grid */}
       <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-        {/* Row 2 (2 + 2 = 4 cols) */}
-        <Card className="min-w-0 p-5 md:col-span-2 xl:col-span-2">
-          <TileHeading
-            title="Income and expenses"
-            subtitle={isWeekly ? 'Weekly totals from your recorded statement' : 'Monthly totals from recorded transactions'}
-          />
+        {/* Row 2: Gradient-filled Rounded Bar Charts */}
+        <ChartContainer
+          title="Income and expenses"
+          subtitle={isWeekly ? 'Weekly totals from your recorded statement' : 'Monthly totals from recorded transactions'}
+          className="md:col-span-2 xl:col-span-2"
+        >
           {data.income_vs_expenses.length ? (
             <div className="h-56 min-w-0" role="img" aria-label="Monthly income and expense trend chart">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={data.income_vs_expenses} barGap={6} barCategoryGap="24%">
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--card-border)" vertical={false} />
+                  <defs>
+                    <linearGradient id="finIncomeGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#159B72" stopOpacity={0.95} />
+                      <stop offset="100%" stopColor="#0D7A59" stopOpacity={0.72} />
+                    </linearGradient>
+                    <linearGradient id="finExpenseGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#E06D63" stopOpacity={0.95} />
+                      <stop offset="100%" stopColor="#C74B41" stopOpacity={0.72} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 4" stroke="var(--card-border)" strokeOpacity={0.7} vertical={false} />
                   <XAxis dataKey="month" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
                   <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={formatAxisInr} width={52} />
-                  <Tooltip {...tooltipStyle} formatter={(value: number) => formatCurrency(value)} />
-                  <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '6px' }} />
-                  <Bar dataKey="income" name="Income" fill="var(--positive)" radius={[6, 6, 0, 0]} maxBarSize={36} isAnimationActive={false} />
-                  <Bar dataKey="expenses" name="Expenses" fill="var(--negative)" radius={[6, 6, 0, 0]} maxBarSize={36} isAnimationActive={false} />
+                  <Tooltip {...PREMIUM_CHART_TOOLTIP} formatter={(value: number) => formatCurrency(value)} />
+                  <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: '11px', paddingTop: '8px' }} />
+                  <Bar dataKey="income" name="Income" fill="url(#finIncomeGrad)" radius={[7, 7, 2, 2]} maxBarSize={34} isAnimationActive={false} />
+                  <Bar dataKey="expenses" name="Expenses" fill="url(#finExpenseGrad)" radius={[7, 7, 2, 2]} maxBarSize={34} isAnimationActive={false} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -466,24 +395,24 @@ export function FinanceBentoGrid({
               No transaction history available for this period.
             </div>
           )}
-        </Card>
+        </ChartContainer>
 
-        <Card className="min-w-0 p-5 md:col-span-2 xl:col-span-2">
-          <TileHeading
-            title="Expenses by category"
-            subtitle={`Top spending categories in ₹ · ${periodLabel}`}
-          />
+        <ChartContainer
+          title="Expenses by category"
+          subtitle={`Top spending categories in ₹ · ${periodLabel}`}
+          className="md:col-span-2 xl:col-span-2"
+        >
           {topCategories.length ? (
             <div className="h-56 min-w-0" role="img" aria-label="Category expense bar chart">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={topCategories} layout="vertical" margin={{ top: 4, right: 16, left: 4, bottom: 4 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--card-border)" horizontal={false} />
+                  <CartesianGrid strokeDasharray="3 4" stroke="var(--card-border)" strokeOpacity={0.7} horizontal={false} />
                   <XAxis type="number" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={formatAxisInr} />
                   <YAxis type="category" dataKey="category" tick={{ fill: 'var(--text-secondary)', fontSize: 11 }} axisLine={false} tickLine={false} width={96} />
-                  <Tooltip {...tooltipStyle} formatter={(value: number) => [formatCurrency(value), 'Spent']} />
-                  <Bar dataKey="amount" name="Spent" radius={[0, 6, 6, 0]} barSize={18} isAnimationActive={false}>
+                  <Tooltip {...PREMIUM_CHART_TOOLTIP} formatter={(value: number) => [formatCurrency(value), 'Spent']} />
+                  <Bar dataKey="amount" name="Spent" radius={[2, 7, 7, 2]} barSize={18} isAnimationActive={false}>
                     {topCategories.map((item) => (
-                      <Cell key={item.category} fill={item.color} />
+                      <Cell key={item.category} fill={item.color} fillOpacity={0.88} />
                     ))}
                   </Bar>
                 </BarChart>
@@ -494,34 +423,37 @@ export function FinanceBentoGrid({
               No categorized expenses recorded for this period.
             </div>
           )}
-        </Card>
+        </ChartContainer>
 
-        {/* Row 3 (Full width 4 cols when multi-point trend exists) */}
+        {/* Row 3: Smooth Translucent Area Chart (only when multi-point trend exists) */}
         {data.savings_trend.length > 1 && (
-          <Card className="min-w-0 p-5 md:col-span-2 xl:col-span-4">
-            <TileHeading
-              title="Savings trend"
-              subtitle={isWeekly ? 'Weekly net cash flow surplus/deficit from recorded transactions' : 'Monthly surplus from recorded income and expenses'}
-            />
+          <ChartContainer
+            title="Savings trend"
+            subtitle={isWeekly ? 'Weekly net cash flow surplus/deficit from recorded transactions' : 'Monthly surplus from recorded income and expenses'}
+            className="md:col-span-2 xl:col-span-4"
+          >
             <div className="h-44 min-w-0" role="img" aria-label="Monthly savings trend chart">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={data.savings_trend}>
                   <defs>
-                    <linearGradient id="financeSavings" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="var(--primary)" stopOpacity={0.22} /><stop offset="95%" stopColor="var(--primary)" stopOpacity={0} /></linearGradient>
+                    <linearGradient id="financeSavings" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#159B72" stopOpacity={0.26} />
+                      <stop offset="95%" stopColor="#159B72" stopOpacity={0.01} />
+                    </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--card-border)" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 4" stroke="var(--card-border)" strokeOpacity={0.7} vertical={false} />
                   <XAxis dataKey="month" tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} />
                   <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 11 }} axisLine={false} tickLine={false} tickFormatter={formatAxisInr} width={54} />
-                  <Tooltip {...tooltipStyle} formatter={(value: number) => formatCurrency(value)} />
-                  <Area type="monotone" dataKey="savings" name="Net Cash Flow" stroke="var(--primary)" fill="url(#financeSavings)" strokeWidth={2} isAnimationActive={false} />
+                  <Tooltip {...PREMIUM_CHART_TOOLTIP} formatter={(value: number) => formatCurrency(value)} />
+                  <Area type="monotone" dataKey="savings" name="Net Cash Flow" stroke="#159B72" fill="url(#financeSavings)" strokeWidth={2.25} isAnimationActive={false} />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
-          </Card>
+          </ChartContainer>
         )}
 
         {/* Row 4 (2 + 1 + 1 = 4 cols) */}
-        <Card className="min-w-0 p-5 md:col-span-2">
+        <FrostedCard className="md:col-span-2">
           <TileHeading
             title="Recent transactions"
             subtitle="Latest records in your ledger"
@@ -554,9 +486,9 @@ export function FinanceBentoGrid({
               </button>
             </div>
           )}
-        </Card>
+        </FrostedCard>
 
-        <Card className="min-w-0 p-5">
+        <FrostedCard>
           <TileHeading
             title="Budget pacing"
             subtitle={data.total_budget_allocated > 0 ? `${formatPercent(data.budget_utilization)} of total budget used` : 'No budget configured'}
@@ -590,9 +522,9 @@ export function FinanceBentoGrid({
               </button>
             </div>
           )}
-        </Card>
+        </FrostedCard>
 
-        <Card className="min-w-0 p-5">
+        <FrostedCard>
           <TileHeading
             title="Savings goals"
             subtitle="Progress from your saved goals"
@@ -624,11 +556,11 @@ export function FinanceBentoGrid({
               </button>
             </div>
           )}
-        </Card>
+        </FrostedCard>
 
         {/* Optional Full-Width Row (4 cols): Financial insights */}
         {data.insights.length > 0 && (
-          <Card className="min-w-0 p-5 md:col-span-2 xl:col-span-4">
+          <FrostedCard className="md:col-span-2 xl:col-span-4">
             <TileHeading title="Financial insights" subtitle="Based on your recorded activity" />
             <ul className="grid gap-3 md:grid-cols-2" aria-label="Financial insights">
               {data.insights.map((insight, index) => (
@@ -638,7 +570,7 @@ export function FinanceBentoGrid({
                 </li>
               ))}
             </ul>
-          </Card>
+          </FrostedCard>
         )}
       </div>
     </div>

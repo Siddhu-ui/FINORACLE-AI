@@ -3,7 +3,7 @@ from typing import List, Optional, Dict, Any
 
 class LoanRequest(BaseModel):
     principal: float = Field(..., gt=0, description="Loan principal amount")
-    annual_rate: float = Field(..., gt=0, le=100, description="Annual interest rate percentage")
+    annual_rate: float = Field(..., ge=0, le=100, description="Annual interest rate percentage")
     tenure_months: int = Field(..., gt=0, le=600, description="Loan tenure in months")
     processing_fee_percent: float = Field(default=0.5, ge=0, le=10)
     extra_monthly_prepayment: float = Field(default=0.0, ge=0)

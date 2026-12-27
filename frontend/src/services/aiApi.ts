@@ -3,7 +3,13 @@
  * Attaches the local FastAPI JWT (`Authorization: Bearer <token>`)
  * so every /api/ai/* request is strictly scoped to the verified user_id.
  */
-import { HEALTH_URL, apiRequest } from '@/services/api';
+import { HEALTH_URL, apiRequest, getAuthToken } from '@/services/api';
+import {
+  dedupeRequest,
+  invalidateCachePrefix,
+  readCache,
+  writeCache,
+} from '@/services/dataCache';
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return apiRequest<T>(path, { ...init, requireAuth: true });
@@ -411,31 +417,87 @@ export const aiApi = {
       body: JSON.stringify({ description, category_hint: categoryHint }),
     }),
 
-  classifyBatch: (transactions: { id?: string; description: string; category?: string }[]) =>
+  classifyBatch: (
+    transactions: { id?: string; description: string; category?: string }[],
+    options?: { signal?: AbortSignal }
+  ) =>
     apiFetch<BatchClassifyResponse>('/ai/classify/batch', {
       method: 'POST',
       body: JSON.stringify({ transactions }),
+      signal: options?.signal,
     }),
 
-  getClassifierEvaluation: () => apiFetch<ClassifierEvaluationReport>('/ai/classify/evaluation'),
+  getCachedPrediction: (txId: string, description: string, category: string) =>
+    readCache<BatchClassifyItemResult>(
+      getAuthToken(),
+      `ml_preds:${txId}:${description}:${category}`,
+      15 * 60 * 1000
+    ),
 
-  correctCategory: (payload: {
+  cachePredictions: (items: { id: string; description: string; category: string }[], results: BatchClassifyItemResult[]) => {
+    const token = getAuthToken();
+    if (!token) return;
+    const byId = new Map(results.filter((r) => r.id).map((r) => [r.id as string, r]));
+    for (const tx of items) {
+      const pred = byId.get(tx.id);
+      if (pred) {
+        writeCache(token, `ml_preds:${tx.id}:${tx.description}:${tx.category}`, pred);
+      }
+    }
+  },
+
+  getCachedClassifierEvaluation: () =>
+    readCache<ClassifierEvaluationReport>(getAuthToken(), 'ai:eval', 30 * 60 * 1000),
+
+  getClassifierEvaluation: () => {
+    const token = getAuthToken();
+    const cached = readCache<ClassifierEvaluationReport>(token, 'ai:eval', 30 * 60 * 1000);
+    if (cached) return Promise.resolve(cached);
+    return dedupeRequest(token, 'ai:eval', async () => {
+      const res = await apiFetch<ClassifierEvaluationReport>('/ai/classify/evaluation');
+      writeCache(token, 'ai:eval', res);
+      return res;
+    });
+  },
+
+  correctCategory: async (payload: {
     transaction_id: string;
     corrected_category: string;
     predicted_category?: string;
     confidence?: number;
     confirmed: boolean;
-  }) =>
-    apiFetch<{ confirmed: boolean; updated: boolean; feedback_saved: boolean }>('/ai/categories/correct', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }) => {
+    const res = await apiFetch<{ confirmed: boolean; updated: boolean; feedback_saved: boolean }>(
+      '/ai/categories/correct',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+    invalidateCachePrefix('tx:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('ai:insights');
+    invalidateCachePrefix('ml_preds:');
+    return res;
+  },
 
   getForecast: (months = 3) => apiFetch<ExpenseForecastResponse>(`/ai/forecast?months=${months}`),
 
   getAnomalies: () => apiFetch<AnomalyDetectionResponse>('/ai/anomalies'),
 
-  getInsights: (useLlm = false) => apiFetch<AIInsightsResponse>(`/ai/insights?use_llm=${useLlm}`),
+  getCachedInsights: (useLlm = false) =>
+    readCache<AIInsightsResponse>(getAuthToken(), `ai:insights:${useLlm ? 'llm' : 'det'}`),
+
+  getInsights: (useLlm = false) => {
+    const token = getAuthToken();
+    const key = `ai:insights:${useLlm ? 'llm' : 'det'}`;
+    return dedupeRequest(token, key, async () => {
+      const res = await apiFetch<AIInsightsResponse>(`/ai/insights?use_llm=${useLlm}`);
+      writeCache(token, key, res);
+      return res;
+    });
+  },
 
   queryRag: (query: string, topK = 4) =>
     apiFetch<RagQueryResponse>('/ai/rag/query', {
@@ -443,9 +505,27 @@ export const aiApi = {
       body: JSON.stringify({ query, top_k: topK }),
     }),
 
-  getRagSources: () => apiFetch<{ sources: RagSourceDoc[] }>('/ai/rag/sources'),
+  getRagSources: () => {
+    const token = getAuthToken();
+    const cached = readCache<{ sources: RagSourceDoc[] }>(token, 'ai:rag_sources', 30 * 60 * 1000);
+    if (cached) return Promise.resolve(cached);
+    return dedupeRequest(token, 'ai:rag_sources', async () => {
+      const res = await apiFetch<{ sources: RagSourceDoc[] }>('/ai/rag/sources');
+      writeCache(token, 'ai:rag_sources', res);
+      return res;
+    });
+  },
 
-  getRagStatus: () => apiFetch<RagStatusResponse>('/ai/rag/status'),
+  getRagStatus: () => {
+    const token = getAuthToken();
+    const cached = readCache<RagStatusResponse>(token, 'ai:rag_status', 10 * 60 * 1000);
+    if (cached) return Promise.resolve(cached);
+    return dedupeRequest(token, 'ai:rag_status', async () => {
+      const res = await apiFetch<RagStatusResponse>('/ai/rag/status');
+      writeCache(token, 'ai:rag_status', res);
+      return res;
+    });
+  },
 
   copilotChat: (sessionId: string, message: string) =>
     apiFetch<CopilotChatResponse>('/ai/copilot/chat', {

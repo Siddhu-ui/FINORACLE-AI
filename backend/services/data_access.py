@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from backend.db.database import get_connection
+from backend.ml.classifier import invalidate_personalized_classifier
 
 
 def _utc_now() -> str:
@@ -209,6 +210,29 @@ class UserDataAccess:
             )
         return self.get_profile()
 
+    def get_dashboard_bundle(self, limit: int = 5000) -> Dict[str, Any]:
+        """Fetch profile, transactions, budgets, and goals in a single SQLite connection."""
+        with get_connection() as conn:
+            p_row = conn.execute("SELECT * FROM users WHERE id = ?", (self.user_id,)).fetchone()
+            t_rows = conn.execute(
+                "SELECT * FROM transactions WHERE user_id = ? ORDER BY date ASC, created_at ASC LIMIT ?",
+                (self.user_id, min(limit, 5000)),
+            ).fetchall()
+            b_rows = conn.execute(
+                "SELECT * FROM budgets WHERE user_id = ? ORDER BY month DESC",
+                (self.user_id,),
+            ).fetchall()
+            g_rows = conn.execute(
+                "SELECT * FROM goals WHERE user_id = ? ORDER BY created_at DESC",
+                (self.user_id,),
+            ).fetchall()
+        return {
+            "profile": _row_to_profile(p_row) if p_row else {},
+            "transactions": [_row_to_transaction(r) for r in t_rows],
+            "budgets": [_row_to_budget(r) for r in b_rows],
+            "goals": [_row_to_goal(r) for r in g_rows],
+        }
+
     # ---- Transactions ----
     def get_transactions(self, limit: int = 2000) -> List[Dict[str, Any]]:
         with get_connection() as conn:
@@ -217,6 +241,162 @@ class UserDataAccess:
                 (self.user_id, min(limit, 5000)),
             ).fetchall()
         return [_row_to_transaction(r) for r in rows]
+
+    def query_transactions_paginated(
+        self,
+        *,
+        page: int = 1,
+        per_page: int = 20,
+        tx_type: Optional[str] = None,
+        category: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        search: Optional[str] = None,
+        sort_by: str = "date",
+        sort_order: str = "desc",
+    ) -> Dict[str, Any]:
+        """Push filtering, sorting, pagination, and summary aggregation directly into SQLite."""
+        clauses = ["user_id = ?"]
+        params: List[Any] = [self.user_id]
+        if tx_type:
+            clauses.append("type = ?")
+            params.append(tx_type)
+        if category:
+            clauses.append("LOWER(category) = LOWER(?)")
+            params.append(category)
+        if start_date:
+            clauses.append("date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("date <= ?")
+            params.append(end_date)
+        if search:
+            like = f"%{search.lower()}%"
+            clauses.append("(LOWER(description) LIKE ? OR LOWER(category) LIKE ?)")
+            params.extend([like, like])
+
+        where_sql = " AND ".join(clauses)
+        direction = "ASC" if sort_order.lower() == "asc" else "DESC"
+        if sort_by == "amount":
+            order_sql = f"amount {direction}, date DESC, created_at DESC"
+        else:
+            order_sql = f"date {direction}, created_at {direction}"
+
+        offset = (page - 1) * per_page
+
+        with get_connection() as conn:
+            agg = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS total_income,
+                    COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS total_expenses,
+                    SUM(CASE WHEN type = 'income' THEN 1 ELSE 0 END) AS income_count,
+                    SUM(CASE WHEN type = 'expense' THEN 1 ELSE 0 END) AS expense_count
+                FROM transactions
+                WHERE {where_sql}
+                """,
+                tuple(params),
+            ).fetchone()
+
+            cat_rows = conn.execute(
+                f"""
+                SELECT category, SUM(amount) AS total_amt, COUNT(*) AS cnt
+                FROM transactions
+                WHERE {where_sql} AND type = 'expense'
+                GROUP BY category
+                ORDER BY total_amt DESC
+                """,
+                tuple(params),
+            ).fetchall()
+
+            page_rows = conn.execute(
+                f"""
+                SELECT * FROM transactions
+                WHERE {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                tuple([*params, per_page, offset]),
+            ).fetchall()
+
+        total = int(agg["total"] or 0) if agg else 0
+        total_income = round(float(agg["total_income"] or 0.0), 2) if agg else 0.0
+        total_expenses = round(float(agg["total_expenses"] or 0.0), 2) if agg else 0.0
+        income_count = int(agg["income_count"] or 0) if agg else 0
+        expense_count = int(agg["expense_count"] or 0) if agg else 0
+        net_balance = round(total_income - total_expenses, 2)
+        savings_rate = round((net_balance / total_income) * 100.0, 2) if total_income > 0 else 0.0
+
+        category_breakdown = [
+            {
+                "category": str(r["category"] or "Other"),
+                "amount": round(float(r["total_amt"] or 0.0), 2),
+                "percentage": round((float(r["total_amt"] or 0.0) / total_expenses) * 100.0, 2)
+                if total_expenses > 0
+                else 0.0,
+                "transaction_count": int(r["cnt"] or 0),
+            }
+            for r in cat_rows
+        ]
+
+        total_pages = (total + per_page - 1) // per_page if total else 0
+        return {
+            "data": [_row_to_transaction(r) for r in page_rows],
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": total_pages,
+            "summary": {
+                "total_income": total_income,
+                "total_expenses": total_expenses,
+                "net_balance": net_balance,
+                "savings_rate": savings_rate,
+                "income_count": income_count,
+                "expense_count": expense_count,
+                "category_breakdown": category_breakdown,
+            },
+        }
+
+    def get_period_summary_sql(self, start_date: str, end_date: str) -> Dict[str, Any]:
+        """Compute exact period totals and category breakdown directly in SQLite."""
+        with get_connection() as conn:
+            agg = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS income,
+                    COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expenses
+                FROM transactions
+                WHERE user_id = ? AND date >= ? AND date <= ?
+                """,
+                (self.user_id, start_date, end_date),
+            ).fetchone()
+            cat_rows = conn.execute(
+                """
+                SELECT category, SUM(amount) AS total_amt
+                FROM transactions
+                WHERE user_id = ? AND date >= ? AND date <= ? AND type = 'expense'
+                GROUP BY category
+                ORDER BY total_amt DESC
+                """,
+                (self.user_id, start_date, end_date),
+            ).fetchall()
+
+        income = round(float(agg["income"] or 0.0), 2) if agg else 0.0
+        expenses = round(float(agg["expenses"] or 0.0), 2) if agg else 0.0
+        return {
+            "income": income,
+            "expenses": expenses,
+            "savings": round(income - expenses, 2),
+            "spendingByCategory": [
+                {
+                    "category": str(r["category"] or "Other"),
+                    "amount": round(float(r["total_amt"] or 0.0), 2),
+                    "color": "#D65A50",
+                }
+                for r in cat_rows
+            ],
+        }
 
     def get_transaction_by_id(self, transaction_id: str) -> Optional[Dict[str, Any]]:
         with get_connection() as conn:
@@ -369,6 +549,7 @@ class UserDataAccess:
                 "DELETE FROM goals WHERE user_id = ? AND title LIKE ?",
                 (self.user_id, f"{self.SAMPLE_GOAL_PREFIX}%"),
             )
+        invalidate_personalized_classifier(self.user_id)
         return {
             "transactions_removed": tx_cur.rowcount,
             "budgets_removed": b_cur.rowcount,
@@ -433,6 +614,7 @@ class UserDataAccess:
                     (self.user_id,),
                 )
                 budgets_removed = b_cur.rowcount
+        invalidate_personalized_classifier(self.user_id)
         return {
             "transactions_removed": tx_cur.rowcount,
             "corrections_removed": corr_cur.rowcount,
@@ -501,6 +683,7 @@ class UserDataAccess:
                 ),
             )
 
+        invalidate_personalized_classifier(self.user_id)
         return {
             "updated": True,
             "feedback_saved": True,

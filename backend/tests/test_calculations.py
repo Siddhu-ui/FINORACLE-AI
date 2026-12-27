@@ -33,6 +33,39 @@ class TestFinancialCalculations(unittest.TestCase):
         self.assertTrue(prepaid["prepayment_impact"]["interest_saved"] > 0)
         self.assertTrue(prepaid["prepayment_impact"]["actual_tenure_months"] < 240)
 
+    def test_zero_interest_no_cost_emi(self):
+        # Product EMI: ₹18,000 at 0% for 6 months with 1% processing fee
+        res = calculate_loan_emi(
+            principal=18000,
+            annual_rate_percent=0.0,
+            tenure_months=6,
+            processing_fee_percent=1.0,
+            extra_monthly_prepayment=0,
+        )
+        self.assertEqual(res["emi"], 3000.0)
+        self.assertEqual(res["total_interest"], 0.0)
+        self.assertEqual(res["total_repayment"], 18000.0)
+        self.assertEqual(res["processing_fee"], 180.0)
+        self.assertEqual(len(res["schedule"]), 6)
+        self.assertEqual(res["schedule"][-1]["balance"], 0.0)
+        self.assertEqual(res["prepayment_impact"]["interest_saved"], 0.0)
+
+    def test_loan_schemas_allow_zero_interest(self):
+        from backend.models.schemas import LoanRequest
+        from backend.routes.crud_router import LoanCreateRequest
+
+        calc_req = LoanRequest(principal=24000, annual_rate=0, tenure_months=12)
+        self.assertEqual(calc_req.annual_rate, 0)
+
+        create_req = LoanCreateRequest(
+            name="Laptop No-Cost EMI",
+            principal=60000,
+            interest_rate=0,
+            tenure_months=12,
+            emi=5000,
+        )
+        self.assertEqual(create_req.interest_rate, 0)
+
     def test_scenario_simulation(self):
         changes = [
             {"type": "income_increase", "label": "Salary Hike", "amount": 20000},

@@ -1,6 +1,7 @@
 """Full User-Scoped REST CRUD & Deterministic Dashboard Aggregation Router (SQLite)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
@@ -128,7 +129,7 @@ class GoalContributeRequest(BaseModel):
 class LoanCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     principal: float = Field(..., gt=0)
-    interest_rate: float = Field(..., gt=0, le=100)
+    interest_rate: float = Field(..., ge=0, le=100)
     tenure_months: int = Field(..., gt=0, le=600)
     emi: float = Field(..., gt=0)
 
@@ -161,7 +162,7 @@ async def upsert_profile(
 
 # ---- Transactions ----
 @router.get("/transactions")
-async def list_transactions(
+def list_transactions(
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=20, ge=1, le=1000),
     type: Optional[str] = None,
@@ -173,71 +174,26 @@ async def list_transactions(
     sort_order: str = Query(default="desc"),
     auth: Dict[str, str] = Depends(require_current_user),
 ):
-    txs = UserDataAccess(user_id=auth["user_id"]).get_transactions(limit=5000)
-    if type:
-        txs = [t for t in txs if t["type"] == type]
-    if category:
-        txs = [t for t in txs if t["category"].lower() == category.lower()]
-    if start_date:
-        txs = [t for t in txs if t["date"] >= start_date]
-    if end_date:
-        txs = [t for t in txs if t["date"] <= end_date]
-    if search:
-        q = search.lower()
-        txs = [t for t in txs if q in t["description"].lower() or q in t["category"].lower()]
-
-    reverse = sort_order.lower() != "asc"
-    if sort_by == "amount":
-        txs.sort(key=lambda t: t["amount"], reverse=reverse)
-    else:
-        txs.sort(key=lambda t: (t["date"], t["created_at"]), reverse=reverse)
-
-    total = len(txs)
-    period_summary = compute_period_summary(txs)
-    cat_breakdown = compute_category_breakdown(txs)
-    income_count = sum(1 for t in txs if t["type"] == "income")
-    expense_count = sum(1 for t in txs if t["type"] == "expense")
-
-    start_idx = (page - 1) * per_page
-    paged = txs[start_idx : start_idx + per_page]
-    total_pages = (total + per_page - 1) // per_page if total else 0
-    return {
-        "data": paged,
-        "total": total,
-        "page": page,
-        "per_page": per_page,
-        "total_pages": total_pages,
-        "summary": {
-            "total_income": period_summary["income"],
-            "total_expenses": period_summary["expenses"],
-            "net_balance": period_summary["net_cash_flow"],
-            "savings_rate": period_summary["savings_rate"],
-            "income_count": income_count,
-            "expense_count": expense_count,
-            "category_breakdown": cat_breakdown["categories"],
-        },
-    }
+    return UserDataAccess(user_id=auth["user_id"]).query_transactions_paginated(
+        page=page,
+        per_page=per_page,
+        tx_type=type,
+        category=category,
+        start_date=start_date,
+        end_date=end_date,
+        search=search,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
 
 
 @router.get("/transactions/summary")
-async def get_transactions_summary(
+def get_transactions_summary(
     start_date: str,
     end_date: str,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
-    txs = UserDataAccess(user_id=auth["user_id"]).get_transactions(limit=5000)
-    filtered = [t for t in txs if start_date <= t["date"] <= end_date]
-    summary = compute_period_summary(filtered)
-    bd = compute_category_breakdown(filtered)
-    return {
-        "income": summary["income"],
-        "expenses": summary["expenses"],
-        "savings": summary["net_cash_flow"],
-        "spendingByCategory": [
-            {"category": c["category"], "amount": c["amount"], "color": "#D65A50"}
-            for c in bd["categories"]
-        ],
-    }
+    return UserDataAccess(user_id=auth["user_id"]).get_period_summary_sql(start_date, end_date)
 
 
 @router.post("/transactions")
@@ -276,7 +232,8 @@ async def parse_statement_upload(
     da = UserDataAccess(user_id=auth["user_id"])
     corrections = da.get_category_corrections()
     try:
-        analysis = parse_statement_file(
+        analysis = await asyncio.to_thread(
+            parse_statement_file,
             file_bytes=raw_bytes,
             filename=file.filename or "statement.pdf",
             password=password,
@@ -570,16 +527,17 @@ async def delete_scenario(
 
 # ---- Dashboard Aggregation ----
 @router.get("/dashboard")
-async def get_dashboard(
+def get_dashboard(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     auth: Dict[str, str] = Depends(require_current_user),
 ):
     da = UserDataAccess(user_id=auth["user_id"])
-    profile = da.get_profile() or {}
-    all_txs = da.get_transactions(limit=5000)
-    budgets = da.get_budgets()
-    goals = da.get_goals()
+    bundle = da.get_dashboard_bundle(limit=5000)
+    profile = bundle["profile"]
+    all_txs = bundle["transactions"]
+    budgets = bundle["budgets"]
+    goals = bundle["goals"]
 
     today = date.today()
     cur_month = today.strftime("%Y-%m")
@@ -590,13 +548,28 @@ async def get_dashboard(
     summary = compute_period_summary(period_txs)
     bd = compute_category_breakdown(period_txs)
 
-    palette = ["#159B72", "#0D7A59", "#172B4D", "#334155", "#64748B", "#D65A50", "#B45309"]
+    category_color_map = {
+        "housing": "#172B4D",
+        "food": "#159B72",
+        "groceries": "#0D7A59",
+        "transportation": "#2563EB",
+        "utilities": "#0284C7",
+        "healthcare": "#DC2626",
+        "education": "#4F46E5",
+        "entertainment": "#7C3AED",
+        "shopping": "#D97706",
+        "travel": "#0891B2",
+        "investments": "#059669",
+        "savings": "#10B981",
+        "other": "#64748B",
+    }
+    palette = ["#159B72", "#0D7A59", "#172B4D", "#2563EB", "#D97706", "#7C3AED", "#64748B"]
     spending_by_category = [
         {
             "category": c["category"],
             "amount": c["amount"],
             "percentage": round(c["percentage"]),
-            "color": palette[idx % len(palette)],
+            "color": category_color_map.get(c["category"].lower(), palette[idx % len(palette)]),
         }
         for idx, c in enumerate(bd["categories"])
     ]
@@ -742,7 +715,7 @@ async def get_dashboard(
 
 # ---- Sample Indian Ledger (explicitly tagged demo data, one-click load / clear) ----
 @router.get("/sample-data/status")
-async def sample_data_status(auth: Dict[str, str] = Depends(require_current_user)):
+def sample_data_status(auth: Dict[str, str] = Depends(require_current_user)):
     da = UserDataAccess(user_id=auth["user_id"])
     total = da.count_transactions()
     sample = da.count_sample_transactions()
@@ -755,7 +728,7 @@ async def sample_data_status(auth: Dict[str, str] = Depends(require_current_user
 
 
 @router.post("/sample-data/load")
-async def load_sample_data(auth: Dict[str, str] = Depends(require_current_user)):
+def load_sample_data(auth: Dict[str, str] = Depends(require_current_user)):
     from backend.services.sample_data import build_sample_ledger
 
     da = UserDataAccess(user_id=auth["user_id"])
@@ -789,6 +762,6 @@ async def load_sample_data(auth: Dict[str, str] = Depends(require_current_user))
 
 
 @router.delete("/sample-data")
-async def clear_sample_data(auth: Dict[str, str] = Depends(require_current_user)):
+def clear_sample_data(auth: Dict[str, str] = Depends(require_current_user)):
     removed = UserDataAccess(user_id=auth["user_id"]).delete_sample_data()
     return {"cleared": True, **removed}

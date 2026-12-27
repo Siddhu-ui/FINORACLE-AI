@@ -23,23 +23,14 @@ import {
   Pie,
   Cell,
 } from 'recharts';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import Papa from 'papaparse';
-import { transactionService, profileService } from '@/services/api';
+import { transactionService } from '@/services/api';
 import { Card, PageHeader, Badge } from '@/components/ui';
-import { formatCurrency, formatPercent, formatDate, getCurrentMonth, getMonthRange, getCategoryColor } from '@/utils';
+import { EmeraldWalletCard, FrostedCard, PREMIUM_CHART_TOOLTIP } from '@/components/ui/fintech';
+import { formatCurrency, formatPercent, formatDate, toLocalDateString } from '@/utils';
+import { getConsistentCategoryColor } from '@/utils/categoryTheme';
 import type { Transaction } from '@/types';
 
-const chartTooltipStyle = {
-  contentStyle: {
-    backgroundColor: 'var(--card)',
-    border: '1px solid var(--card-border)',
-    borderRadius: '8px',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-  },
-};
+const chartTooltipStyle = PREMIUM_CHART_TOOLTIP;
 
 export default function ReportsPage() {
   const [timeframe, setTimeframe] = useState<'this_month' | 'last_3_months' | 'year_to_date'>('this_month');
@@ -51,25 +42,28 @@ export default function ReportsPage() {
   }, [timeframe]);
 
   async function loadTransactions() {
-    setLoading(true);
+    const now = new Date();
+    let start: string;
+    const end = toLocalDateString(now);
+
+    if (timeframe === 'this_month') {
+      start = toLocalDateString(new Date(now.getFullYear(), now.getMonth(), 1));
+    } else if (timeframe === 'last_3_months') {
+      start = toLocalDateString(new Date(now.getFullYear(), now.getMonth() - 2, 1));
+    } else {
+      start = toLocalDateString(new Date(now.getFullYear(), 0, 1));
+    }
+
+    const queryParams = { start_date: start, end_date: end, per_page: 500 };
+    const cached = transactionService.getCachedList(queryParams);
+    if (cached) {
+      setTransactions(cached.data);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      const now = new Date();
-      let start: string;
-      const end = now.toISOString().split('T')[0];
-
-      if (timeframe === 'this_month') {
-        start = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-      } else if (timeframe === 'last_3_months') {
-        start = new Date(now.getFullYear(), now.getMonth() - 2, 1).toISOString().split('T')[0];
-      } else {
-        start = new Date(now.getFullYear(), 0, 1).toISOString().split('T')[0];
-      }
-
-      const res = await transactionService.list({
-        start_date: start,
-        end_date: end,
-        per_page: 500,
-      });
+      const res = await transactionService.list(queryParams);
       setTransactions(res.data);
     } catch (err) {
       console.error('Failed to load transactions for report:', err);
@@ -101,11 +95,15 @@ export default function ReportsPage() {
   const categoryData = Object.entries(expenseByCategory).map(([category, amount]) => ({
     name: category,
     value: amount,
-    color: getCategoryColor(category),
+    color: getConsistentCategoryColor(category),
   }));
 
-  // Export PDF Report using jsPDF
-  function exportPDF() {
+  // Export PDF Report using lazily loaded jsPDF + autoTable (keeps route bundle lean)
+  async function exportPDF() {
+    const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+      import('jspdf'),
+      import('jspdf-autotable'),
+    ]);
     const doc = new jsPDF();
 
     // Brand Header
@@ -189,8 +187,9 @@ export default function ReportsPage() {
     doc.save(`FinOracle_Report_${timeframe}_${new Date().toISOString().split('T')[0]}.pdf`);
   }
 
-  // Export CSV Statement
-  function exportCSV() {
+  // Export CSV Statement using lazily loaded PapaParse
+  async function exportCSV() {
+    const Papa = (await import('papaparse')).default;
     const csvData = transactions.map((t) => ({
       Date: t.date,
       Description: t.description,
@@ -271,33 +270,42 @@ export default function ReportsPage() {
         </div>
       ) : (
         <>
-          {/* Key Summary Stats */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            <Card className="p-5 border-l-4 border-l-positive">
-              <span className="text-xs font-medium text-text-muted uppercase">Total Inflows</span>
-              <p className="text-2xl font-bold text-positive mt-1">{formatCurrency(totalIncome)}</p>
-              <p className="text-xs text-text-secondary mt-1">Total revenue collected</p>
-            </Card>
+          {/* Key Summary Strip — Premium Emerald Capital Card + Frosted Efficiency Card */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+            <EmeraldWalletCard
+              label="Net retained capital"
+              statusLabel={netSavings >= 0 ? 'Surplus' : 'Deficit'}
+              statusTone={netSavings >= 0 ? 'positive' : 'negative'}
+              amount={netSavings}
+              signedAmount
+              subtitle={`Recorded inflows minus outflows · ${timeframe.replace(/_/g, ' ')} (${transactions.length} records)`}
+              metrics={[
+                { label: 'Total Inflows', value: formatCurrency(totalIncome) },
+                { label: 'Total Outflows', value: formatCurrency(totalExpenses) },
+              ]}
+              className="lg:col-span-8"
+            />
 
-            <Card className="p-5 border-l-4 border-l-negative">
-              <span className="text-xs font-medium text-text-muted uppercase">Total Outflows</span>
-              <p className="text-2xl font-bold text-negative mt-1">{formatCurrency(totalExpenses)}</p>
-              <p className="text-xs text-text-secondary mt-1">Total operational expenditures</p>
-            </Card>
-
-            <Card className={`p-5 border-l-4 ${netSavings >= 0 ? 'border-l-primary' : 'border-l-warning'}`}>
-              <span className="text-xs font-medium text-text-muted uppercase">Net Retained Capital</span>
-              <p className={`text-2xl font-bold mt-1 ${netSavings >= 0 ? 'text-primary' : 'text-warning'}`}>
-                {formatCurrency(netSavings)}
+            <FrostedCard className="flex flex-col justify-between lg:col-span-4">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-text-secondary">
+                    Savings Efficiency
+                  </span>
+                  <Badge variant={savingsRate >= 20 ? 'positive' : savingsRate < 0 ? 'negative' : 'warning'}>
+                    {totalIncome > 0 ? (savingsRate >= 20 ? 'Healthy' : savingsRate < 0 ? 'Deficit' : 'Building') : 'No Income'}
+                  </Badge>
+                </div>
+                <p className={`mt-3 text-3xl font-bold tabular-nums tracking-tight ${savingsRate < 0 ? 'text-negative' : 'text-text-primary'}`}>
+                  {totalIncome > 0 ? formatPercent(savingsRate) : '—'}
+                </p>
+              </div>
+              <p className="mt-4 border-t border-card-border pt-3 text-xs text-text-secondary">
+                {totalIncome > 0
+                  ? 'Percentage of recorded income retained in this report scope.'
+                  : 'Record income transactions to compute savings efficiency.'}
               </p>
-              <p className="text-xs text-text-secondary mt-1">Accumulated cash reserve</p>
-            </Card>
-
-            <Card className="p-5 border-l-4 border-l-secondary">
-              <span className="text-xs font-medium text-text-muted uppercase">Savings Efficiency</span>
-              <p className="text-2xl font-bold text-text-primary mt-1">{formatPercent(savingsRate)}</p>
-              <p className="text-xs text-text-secondary mt-1">Percentage of income retained</p>
-            </Card>
+            </FrostedCard>
           </div>
 
           {/* Visual Breakdown */}

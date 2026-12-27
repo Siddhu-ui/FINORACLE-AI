@@ -6,8 +6,11 @@ with user financial records.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -255,12 +258,16 @@ class RuleBasedTransactionClassifier:
         ),
     }
 
+    _COMPILED_RULES: Dict[str, Tuple[re.Pattern[str], ...]] = {
+        cat: tuple(re.compile(p) for p in patterns) for cat, patterns in RULES.items()
+    }
+
     def predict_one(self, text: str) -> Tuple[str, float]:
         norm = normalize_text(text)
         best_cat = "shopping"
         best_hits = 0
-        for cat, patterns in self.RULES.items():
-            hits = sum(1 for p in patterns if re.search(p, norm))
+        for cat, patterns in self._COMPILED_RULES.items():
+            hits = sum(1 for p in patterns if p.search(norm))
             if hits > best_hits:
                 best_hits = hits
                 best_cat = cat
@@ -269,6 +276,9 @@ class RuleBasedTransactionClassifier:
 
     def predict(self, texts: List[str]) -> List[str]:
         return [self.predict_one(t)[0] for t in texts]
+
+
+_RULE_CLASSIFIER = RuleBasedTransactionClassifier()
 
 
 @lru_cache(maxsize=1)
@@ -332,10 +342,48 @@ def _get_base_ml_pipeline() -> Pipeline:
     return pipe
 
 
+_PERSONALIZED_CACHE_LOCK = threading.Lock()
+_PERSONALIZED_PIPELINE_CACHE: "OrderedDict[Tuple[str, str], Pipeline]" = OrderedDict()
+_MAX_PERSONALIZED_MODELS = 32
+
+
+def _corrections_signature(user_corrections: List[Dict[str, Any]]) -> str:
+    pairs = sorted(
+        (
+            normalize_text(str(c.get("description") or "")),
+            canonicalize_category(str(c.get("corrected_category") or "")),
+        )
+        for c in user_corrections
+    )
+    return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()[:20]
+
+
+def invalidate_personalized_classifier(user_id: Optional[str] = None) -> None:
+    """Safely evict cached personalized ML model(s) when user corrections change."""
+    with _PERSONALIZED_CACHE_LOCK:
+        if user_id is None:
+            _PERSONALIZED_PIPELINE_CACHE.clear()
+            return
+        for key in list(_PERSONALIZED_PIPELINE_CACHE.keys()):
+            if key[0] == user_id:
+                _PERSONALIZED_PIPELINE_CACHE.pop(key, None)
+
+
 def _get_personalized_pipeline(
     user_corrections: List[Dict[str, Any]],
+    user_id: Optional[str] = None,
 ) -> Pipeline:
-    """Incrementally blend user corrections into a per-request model without mutating global state."""
+    """Reuse a user-scoped personalized TF-IDF + LogisticRegression model safely when corrections are unchanged."""
+    scope = user_id or "_anon"
+    sig = _corrections_signature(user_corrections)
+    cache_key = (scope, sig)
+
+    with _PERSONALIZED_CACHE_LOCK:
+        cached = _PERSONALIZED_PIPELINE_CACHE.get(cache_key)
+        if cached is not None:
+            _PERSONALIZED_PIPELINE_CACHE.move_to_end(cache_key)
+            return cached
+
     dataset = load_benchmark_dataset()
     records = dataset["records"]
     texts = [normalize_text(r["text"]) for r in records]
@@ -352,30 +400,40 @@ def _get_personalized_pipeline(
 
     pipe = _build_pipeline()
     pipe.fit(texts, labels)
+
+    with _PERSONALIZED_CACHE_LOCK:
+        # Evict any older version for the same user_id first so memory stays lean
+        for k in list(_PERSONALIZED_PIPELINE_CACHE.keys()):
+            if k[0] == scope and k != cache_key:
+                _PERSONALIZED_PIPELINE_CACHE.pop(k, None)
+        _PERSONALIZED_PIPELINE_CACHE[cache_key] = pipe
+        _PERSONALIZED_PIPELINE_CACHE.move_to_end(cache_key)
+        while len(_PERSONALIZED_PIPELINE_CACHE) > _MAX_PERSONALIZED_MODELS:
+            _PERSONALIZED_PIPELINE_CACHE.popitem(last=False)
+
     return pipe
 
 
-def classify_transaction(
-    description: str,
-    category_hint: str = "",
-    user_corrections: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
-    """Classify a single transaction narration into one of the 12 canonical categories.
-
-    Priority order:
-    1. Exact normalized match in authenticated user's persisted corrections (`user_override`).
-    2. Personalized TF-IDF + LogisticRegression (if user has >= 3 corrections) or base benchmark ML model.
-    3. Rule-based tie-breaker boost only when ML confidence is low (< 0.25) and rule matches strongly.
-    """
-    norm_desc = normalize_text(description)
-    combined = normalize_text(f"{description} {category_hint}".strip())
-    corrections = user_corrections or []
-
-    # 1. Check user override priority
-    for corr in corrections:
+def _prepare_normalized_overrides(
+    user_corrections: List[Dict[str, Any]],
+) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    for corr in user_corrections:
         corr_desc = normalize_text(str(corr.get("description") or ""))
         corr_cat = str(corr.get("corrected_category") or "").strip()
-        if corr_desc and norm_desc and (corr_desc == norm_desc or corr_desc in norm_desc):
+        if corr_desc:
+            out.append((corr_desc, corr_cat))
+    return out
+
+
+def _match_user_override(
+    norm_desc: str,
+    normalized_overrides: List[Tuple[str, str]],
+) -> Optional[Dict[str, Any]]:
+    if not norm_desc:
+        return None
+    for corr_desc, corr_cat in normalized_overrides:
+        if corr_desc == norm_desc or corr_desc in norm_desc:
             canonical = canonicalize_category(corr_cat)
             return {
                 "category": canonical,
@@ -385,19 +443,16 @@ def classify_transaction(
                 "source": "user_feedback",
                 "top_alternatives": [],
             }
+    return None
 
-    # 2. ML pipeline prediction
-    if len(corrections) >= 3:
-        pipe = _get_personalized_pipeline(corrections)
-        model_name = "tfidf-logreg-personalized-v1"
-    else:
-        pipe = _get_base_ml_pipeline()
-        model_name = "tfidf-logistic-regression-v1"
 
-    probs = pipe.predict_proba([combined or norm_desc])[0]
-    classes = list(pipe.named_steps["clf"].classes_)
+def _format_ml_prediction(
+    probs: np.ndarray,
+    classes: List[str],
+    combined_text: str,
+    base_model_name: str,
+) -> Dict[str, Any]:
     order = np.argsort(probs)[::-1]
-
     top_idx = int(order[0])
     ml_cat = str(classes[top_idx])
     ml_conf = float(probs[top_idx])
@@ -411,15 +466,15 @@ def classify_transaction(
         for idx in order[1:3]
     ]
 
-    # 3. Rule check for unseen brand keywords where TF-IDF vocabulary has low confidence
-    rule_clf = RuleBasedTransactionClassifier()
-    rule_cat, rule_conf = rule_clf.predict_one(combined or norm_desc)
     final_cat = ml_cat
     final_conf = ml_conf
-    if ml_conf < 0.25 and rule_conf >= 0.55:
-        final_cat = rule_cat
-        final_conf = rule_conf
-        model_name = "tfidf-logreg-with-rule-assist-v1"
+    model_name = base_model_name
+    if ml_conf < 0.25:
+        rule_cat, rule_conf = _RULE_CLASSIFIER.predict_one(combined_text)
+        if rule_conf >= 0.55:
+            final_cat = rule_cat
+            final_conf = rule_conf
+            model_name = "tfidf-logreg-with-rule-assist-v1"
 
     return {
         "category": final_cat,
@@ -431,26 +486,103 @@ def classify_transaction(
     }
 
 
+def classify_transaction(
+    description: str,
+    category_hint: str = "",
+    user_corrections: Optional[List[Dict[str, Any]]] = None,
+    *,
+    user_id: Optional[str] = None,
+    _batch_models: Optional[Dict[str, Pipeline]] = None,
+) -> Dict[str, Any]:
+    """Classify a single transaction narration into one of the 12 canonical categories.
+
+    Priority order:
+    1. Exact normalized match in authenticated user's persisted corrections (`user_override`).
+    2. Cached personalized TF-IDF + LogisticRegression (if user has >= 3 corrections) or base benchmark ML model.
+    3. Rule-based tie-breaker boost only when ML confidence is low (< 0.25) and rule matches strongly.
+    """
+    norm_desc = normalize_text(description)
+    combined = normalize_text(f"{description} {category_hint}".strip()) or norm_desc
+    corrections = user_corrections or []
+
+    # 1. Check user override priority
+    override_hit = _match_user_override(norm_desc, _prepare_normalized_overrides(corrections))
+    if override_hit is not None:
+        return override_hit
+
+    # 2. ML pipeline prediction (reuses user-scoped cached model when unchanged)
+    if len(corrections) >= 3:
+        models = {} if _batch_models is None else _batch_models
+        if "personalized" not in models:
+            models["personalized"] = _get_personalized_pipeline(corrections, user_id=user_id)
+        pipe = models["personalized"]
+        model_name = "tfidf-logreg-personalized-v1"
+    else:
+        pipe = _get_base_ml_pipeline()
+        model_name = "tfidf-logistic-regression-v1"
+
+    probs = pipe.predict_proba([combined])[0]
+    classes = [str(c) for c in pipe.named_steps["clf"].classes_]
+    return _format_ml_prediction(probs, classes, combined, model_name)
+
+
 def classify_transactions_batch(
     items: List[Dict[str, Any]],
     user_corrections: Optional[List[Dict[str, Any]]] = None,
+    *,
+    user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    results = []
-    for item in items:
-        pred = classify_transaction(
-            description=str(item.get("description") or ""),
-            category_hint=str(item.get("category_hint") or ""),
-            user_corrections=user_corrections,
-        )
-        results.append(
-            {
+    """Vectorized batch transaction classifier: trains/fetches model at most once per batch."""
+    if not items:
+        return []
+
+    corrections = user_corrections or []
+    normalized_overrides = _prepare_normalized_overrides(corrections)
+    results: List[Optional[Dict[str, Any]]] = [None] * len(items)
+
+    ml_indices: List[int] = []
+    ml_texts: List[str] = []
+
+    # Pass 1: resolve exact user correction overrides without touching the ML pipeline
+    for idx, item in enumerate(items):
+        desc = str(item.get("description") or "")
+        hint = str(item.get("category_hint") or "")
+        norm_desc = normalize_text(desc)
+        override_hit = _match_user_override(norm_desc, normalized_overrides)
+        if override_hit is not None:
+            results[idx] = {
+                "id": item.get("id"),
+                "description": item.get("description"),
+                "current_category": item.get("category"),
+                **override_hit,
+            }
+        else:
+            ml_indices.append(idx)
+            ml_texts.append(normalize_text(f"{desc} {hint}".strip()) or norm_desc)
+
+    # Pass 2: single vectorized predict_proba call across all remaining items
+    if ml_indices:
+        if len(corrections) >= 3:
+            pipe = _get_personalized_pipeline(corrections, user_id=user_id)
+            model_name = "tfidf-logreg-personalized-v1"
+        else:
+            pipe = _get_base_ml_pipeline()
+            model_name = "tfidf-logistic-regression-v1"
+
+        prob_matrix = pipe.predict_proba(ml_texts)
+        classes = [str(c) for c in pipe.named_steps["clf"].classes_]
+
+        for pos, idx in enumerate(ml_indices):
+            item = items[idx]
+            pred = _format_ml_prediction(prob_matrix[pos], classes, ml_texts[pos], model_name)
+            results[idx] = {
                 "id": item.get("id"),
                 "description": item.get("description"),
                 "current_category": item.get("category"),
                 **pred,
             }
-        )
-    return results
+
+    return [r for r in results if r is not None]
 
 
 @lru_cache(maxsize=1)

@@ -20,9 +20,9 @@ export function Card({ children, className, hover = false, padding = 'md', onCli
     <div
       onClick={onClick}
       className={cn(
-        'bg-card border border-card-border rounded-xl',
+        'bg-[var(--card)]/95 border border-card-border rounded-2xl shadow-[var(--shadow-soft)]',
         paddings[padding],
-        hover && 'cursor-pointer transition-all duration-300 hover:bg-card-hover hover:border-border-hover hover:shadow-card-hover',
+        hover && 'cursor-pointer transition-all duration-200 hover:-translate-y-0.5 hover:bg-card-hover hover:border-primary/45 hover:shadow-md',
         onClick && 'cursor-pointer',
         className
       )}

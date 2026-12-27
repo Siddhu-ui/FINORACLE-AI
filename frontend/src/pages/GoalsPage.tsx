@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { goalService } from '@/services/api';
 import { Card, Modal, ConfirmDialog, EmptyState, PageHeader, ProgressBar, Badge } from '@/components/ui';
+import { EmeraldWalletCard, FrostedCard } from '@/components/ui/fintech';
 import { formatCurrency, formatPercent, formatDate, monthsBetween, getToday } from '@/utils';
 import type { FinancialGoal, GoalFormData, GoalStatus } from '@/types';
 
@@ -42,8 +43,9 @@ const contributionSchema = z.object({
 type ContributionForm = z.infer<typeof contributionSchema>;
 
 export default function GoalsPage() {
-  const [goals, setGoals] = useState<FinancialGoal[]>([]);
-  const [loading, setLoading] = useState(true);
+  const initialCachedGoals = goalService.getCachedList();
+  const [goals, setGoals] = useState<FinancialGoal[]>(initialCachedGoals ?? []);
+  const [loading, setLoading] = useState(!initialCachedGoals);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingGoal, setEditingGoal] = useState<FinancialGoal | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<FinancialGoal | null>(null);
@@ -72,8 +74,14 @@ export default function GoalsPage() {
     loadGoals();
   }, []);
 
-  async function loadGoals() {
-    setLoading(true);
+  async function loadGoals(showSpinner = false) {
+    const cached = goalService.getCachedList();
+    if (cached && !showSpinner) {
+      setGoals(cached);
+      setLoading(false);
+    } else if (!cached) {
+      setLoading(true);
+    }
     try {
       const data = await goalService.list();
       setGoals(data);
@@ -184,33 +192,44 @@ export default function GoalsPage() {
         </div>
       ) : (
         <>
-          {/* Top Stat Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            <Card className="p-5 border-l-4 border-l-primary">
-              <span className="text-xs font-medium text-text-muted uppercase tracking-wider">Total Targets</span>
-              <p className="text-2xl font-bold text-text-primary mt-1">{formatCurrency(totalTarget)}</p>
-              <p className="text-xs text-text-secondary mt-1">Across {goals.length} target goals</p>
-            </Card>
+          {/* Top Hero Strip — Premium Emerald Corpus Card + Frosted Progress Card */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+            <EmeraldWalletCard
+              label="Accumulated goal corpus"
+              statusLabel={`${activeCount} Active`}
+              statusTone={totalSaved > 0 ? 'positive' : 'neutral'}
+              amount={totalSaved}
+              subtitle={`Across ${goals.length} configured financial goal${goals.length === 1 ? '' : 's'}`}
+              metrics={[
+                { label: 'Total Target', value: formatCurrency(totalTarget) },
+                { label: 'Remaining', value: formatCurrency(Math.max(0, totalTarget - totalSaved)) },
+              ]}
+              actionLabel="New Goal"
+              onAction={handleOpenCreate}
+              className="lg:col-span-7"
+            />
 
-            <Card className="p-5 border-l-4 border-l-positive">
-              <span className="text-xs font-medium text-text-muted uppercase tracking-wider">Accumulated Funds</span>
-              <p className="text-2xl font-bold text-positive mt-1">{formatCurrency(totalSaved)}</p>
-              <p className="text-xs text-text-secondary mt-1">Ready capital allocated</p>
-            </Card>
-
-            <Card className="p-5 border-l-4 border-l-secondary">
-              <span className="text-xs font-medium text-text-muted uppercase tracking-wider">Overall Completion</span>
-              <p className="text-2xl font-bold text-text-primary mt-1">{formatPercent(overallProgress)}</p>
-              <div className="mt-2">
-                <ProgressBar value={overallProgress} color="bg-primary" />
+            <FrostedCard className="flex flex-col justify-between lg:col-span-5">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-text-secondary">
+                    Overall Completion
+                  </span>
+                  <Badge variant={overallProgress >= 50 ? 'positive' : 'primary'}>
+                    {formatPercent(overallProgress)}
+                  </Badge>
+                </div>
+                <p className="mt-3 text-3xl font-bold tabular-nums tracking-tight text-text-primary">
+                  {formatPercent(overallProgress)}
+                </p>
+                <div className="mt-3">
+                  <ProgressBar value={overallProgress} color="bg-primary" />
+                </div>
               </div>
-            </Card>
-
-            <Card className="p-5 border-l-4 border-l-accent">
-              <span className="text-xs font-medium text-text-muted uppercase tracking-wider">Active Guardians</span>
-              <p className="text-2xl font-bold text-accent mt-1">{activeCount} Active</p>
-              <p className="text-xs text-text-secondary mt-1">Actively receiving contributions</p>
-            </Card>
+              <p className="mt-4 border-t border-card-border pt-3 text-xs text-text-secondary">
+                {goals.filter((g) => g.status === 'completed').length} completed · {activeCount} actively tracked
+              </p>
+            </FrostedCard>
           </div>
 
           {/* Goals Grid */}

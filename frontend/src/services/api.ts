@@ -2,6 +2,13 @@
  * FinOracle AI — Self-Contained FastAPI REST & Auth Client
  * Zero external database dependencies. Uses local FastAPI JWT persisted in localStorage.
  */
+import {
+  clearPrivateCache,
+  dedupeRequest,
+  invalidateCachePrefix,
+  readCache,
+  writeCache,
+} from '@/services/dataCache';
 import type {
   Budget,
   BudgetFormData,
@@ -50,6 +57,7 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string): void {
   try {
+    clearPrivateCache();
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
     localStorage.removeItem('finoracle_demo_user');
   } catch {
@@ -59,6 +67,7 @@ export function setAuthToken(token: string): void {
 
 export function clearAuthToken(): void {
   try {
+    clearPrivateCache();
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     localStorage.removeItem('finoracle_demo_user');
   } catch {
@@ -91,7 +100,10 @@ export async function apiRequest<T>(
       ...rest,
       headers,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
     throw new Error(
       `Unable to reach the FinOracle AI backend at ${API_BASE}. Ensure FastAPI is running on port 8000.`
     );
@@ -183,28 +195,66 @@ export const authApi = {
 // Profile Service
 // ============================================================
 export const profileService = {
+  getCached(): UserProfile | null {
+    return readCache<UserProfile>(getAuthToken(), 'profile');
+  },
+
   async get(): Promise<UserProfile | null> {
-    if (!getAuthToken()) return null;
+    const token = getAuthToken();
+    if (!token) return null;
     try {
-      return await apiRequest<UserProfile>('/profile');
+      return await dedupeRequest(token, 'profile', async () => {
+        const prof = await apiRequest<UserProfile>('/profile');
+        writeCache(token, 'profile', prof);
+        return prof;
+      });
     } catch {
       return null;
     }
   },
 
   async upsert(profile: Partial<UserProfile>): Promise<UserProfile> {
-    return apiRequest<UserProfile>('/profile', {
+    const updated = await apiRequest<UserProfile>('/profile', {
       method: 'PUT',
       body: JSON.stringify(profile),
     });
+    writeCache(getAuthToken(), 'profile', updated);
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('ai:insights');
+    return updated;
   },
 };
 
 // ============================================================
 // Transaction Service
 // ============================================================
+function buildTransactionListQuery(params?: {
+  page?: number;
+  per_page?: number;
+  type?: string;
+  category?: string;
+  start_date?: string;
+  end_date?: string;
+  search?: string;
+  sort_by?: string;
+  sort_order?: 'asc' | 'desc';
+}): string {
+  const query = new URLSearchParams();
+  if (params?.page) query.set('page', String(params.page));
+  if (params?.per_page) query.set('per_page', String(params.per_page));
+  if (params?.type) query.set('type', params.type);
+  if (params?.category) query.set('category', params.category);
+  if (params?.start_date) query.set('start_date', params.start_date);
+  if (params?.end_date) query.set('end_date', params.end_date);
+  if (params?.search) query.set('search', params.search);
+  if (params?.sort_by) query.set('sort_by', params.sort_by);
+  if (params?.sort_order) query.set('sort_order', params.sort_order);
+  return query.toString();
+}
+
 export const transactionService = {
-  async list(params?: {
+  getCachedList(params?: {
     page?: number;
     per_page?: number;
     type?: string;
@@ -214,37 +264,76 @@ export const transactionService = {
     search?: string;
     sort_by?: string;
     sort_order?: 'asc' | 'desc';
-  }): Promise<PaginatedResponse<Transaction>> {
-    const query = new URLSearchParams();
-    if (params?.page) query.set('page', String(params.page));
-    if (params?.per_page) query.set('per_page', String(params.per_page));
-    if (params?.type) query.set('type', params.type);
-    if (params?.category) query.set('category', params.category);
-    if (params?.start_date) query.set('start_date', params.start_date);
-    if (params?.end_date) query.set('end_date', params.end_date);
-    if (params?.search) query.set('search', params.search);
-    if (params?.sort_by) query.set('sort_by', params.sort_by);
-    if (params?.sort_order) query.set('sort_order', params.sort_order);
-    const qs = query.toString();
-    return apiRequest<PaginatedResponse<Transaction>>(`/transactions${qs ? `?${qs}` : ''}`);
+  }): PaginatedResponse<Transaction> | null {
+    const qs = buildTransactionListQuery(params);
+    return readCache<PaginatedResponse<Transaction>>(getAuthToken(), `tx:list:${qs}`);
+  },
+
+  async list(
+    params?: {
+      page?: number;
+      per_page?: number;
+      type?: string;
+      category?: string;
+      start_date?: string;
+      end_date?: string;
+      search?: string;
+      sort_by?: string;
+      sort_order?: 'asc' | 'desc';
+    },
+    options?: { signal?: AbortSignal }
+  ): Promise<PaginatedResponse<Transaction>> {
+    const token = getAuthToken();
+    const qs = buildTransactionListQuery(params);
+    const cacheKey = `tx:list:${qs}`;
+    const fetcher = async () => {
+      const res = await apiRequest<PaginatedResponse<Transaction>>(
+        `/transactions${qs ? `?${qs}` : ''}`,
+        { signal: options?.signal }
+      );
+      writeCache(token, cacheKey, res);
+      return res;
+    };
+    // When caller passes an AbortSignal, run directly so cancellation affects only that caller
+    if (options?.signal) {
+      return fetcher();
+    }
+    return dedupeRequest(token, cacheKey, fetcher);
   },
 
   async create(transaction: TransactionFormData): Promise<Transaction> {
-    return apiRequest<Transaction>('/transactions', {
+    const created = await apiRequest<Transaction>('/transactions', {
       method: 'POST',
       body: JSON.stringify(transaction),
     });
+    invalidateCachePrefix('tx:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('ai:insights');
+    invalidateCachePrefix('sample_status');
+    return created;
   },
 
   async update(id: string, transaction: Partial<TransactionFormData>): Promise<Transaction> {
-    return apiRequest<Transaction>(`/transactions/${id}`, {
+    const updated = await apiRequest<Transaction>(`/transactions/${id}`, {
       method: 'PUT',
       body: JSON.stringify(transaction),
     });
+    invalidateCachePrefix('tx:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('ai:insights');
+    invalidateCachePrefix('ml_preds:');
+    return updated;
   },
 
   async delete(id: string): Promise<void> {
     await apiRequest(`/transactions/${id}`, { method: 'DELETE' });
+    invalidateCachePrefix('tx:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('ai:insights');
+    invalidateCachePrefix('sample_status');
   },
 
   async bulkCreate(transactions: TransactionFormData[]): Promise<Transaction[]> {
@@ -252,6 +341,11 @@ export const transactionService = {
       method: 'POST',
       body: JSON.stringify({ transactions }),
     });
+    invalidateCachePrefix('tx:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('ai:insights');
+    invalidateCachePrefix('sample_status');
     return res.data;
   },
 
@@ -302,10 +396,12 @@ export const transactionService = {
     budget?: BudgetFormData | null;
     update_income_baseline?: boolean;
   }): Promise<StatementImportResponse> {
-    return apiRequest<StatementImportResponse>('/transactions/import-statement', {
+    const res = await apiRequest<StatementImportResponse>('/transactions/import-statement', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    invalidateCachePrefix();
+    return res;
   },
 
   async resetAll(clearBudgets = true): Promise<{
@@ -314,19 +410,32 @@ export const transactionService = {
     corrections_removed: number;
     budgets_removed: number;
   }> {
-    return apiRequest(`/transactions/reset?clear_budgets=${clearBudgets ? 'true' : 'false'}`, {
+    const res = await apiRequest<{
+      reset: boolean;
+      transactions_removed: number;
+      corrections_removed: number;
+      budgets_removed: number;
+    }>(`/transactions/reset?clear_budgets=${clearBudgets ? 'true' : 'false'}`, {
       method: 'DELETE',
     });
+    invalidateCachePrefix();
+    return res;
   },
 
   async getSummary(startDate: string, endDate: string) {
+    const token = getAuthToken();
     const qs = new URLSearchParams({ start_date: startDate, end_date: endDate }).toString();
-    return apiRequest<{
-      income: number;
-      expenses: number;
-      savings: number;
-      spendingByCategory: { category: string; amount: number; color: string }[];
-    }>(`/transactions/summary?${qs}`);
+    const cacheKey = `tx:summary:${startDate}:${endDate}`;
+    return dedupeRequest(token, cacheKey, async () => {
+      const res = await apiRequest<{
+        income: number;
+        expenses: number;
+        savings: number;
+        spendingByCategory: { category: string; amount: number; color: string }[];
+      }>(`/transactions/summary?${qs}`);
+      writeCache(token, cacheKey, res);
+      return res;
+    });
   },
 };
 
@@ -334,8 +443,17 @@ export const transactionService = {
 // Budget Service
 // ============================================================
 export const budgetService = {
+  getCachedList(): Budget[] | null {
+    return readCache<Budget[]>(getAuthToken(), 'budgets:list');
+  },
+
   async list(): Promise<Budget[]> {
-    return apiRequest<Budget[]>('/budgets');
+    const token = getAuthToken();
+    return dedupeRequest(token, 'budgets:list', async () => {
+      const res = await apiRequest<Budget[]>('/budgets');
+      writeCache(token, 'budgets:list', res);
+      return res;
+    });
   },
 
   async getForMonth(month: string): Promise<Budget | null> {
@@ -344,10 +462,14 @@ export const budgetService = {
   },
 
   async create(budget: BudgetFormData): Promise<Budget> {
-    return apiRequest<Budget>('/budgets', {
+    const created = await apiRequest<Budget>('/budgets', {
       method: 'POST',
       body: JSON.stringify(budget),
     });
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('ai:insights');
+    return created;
   },
 
   async update(id: string, budget: Partial<BudgetFormData>): Promise<void> {
@@ -355,10 +477,16 @@ export const budgetService = {
       method: 'PUT',
       body: JSON.stringify(budget),
     });
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('ai:insights');
   },
 
   async delete(id: string): Promise<void> {
     await apiRequest(`/budgets/${id}`, { method: 'DELETE' });
+    invalidateCachePrefix('budgets:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('ai:insights');
   },
 };
 
@@ -366,33 +494,103 @@ export const budgetService = {
 // Goal Service
 // ============================================================
 export const goalService = {
+  getCachedList(): FinancialGoal[] | null {
+    return readCache<FinancialGoal[]>(getAuthToken(), 'goals:list');
+  },
+
   async list(): Promise<FinancialGoal[]> {
-    return apiRequest<FinancialGoal[]>('/goals');
+    const token = getAuthToken();
+    return dedupeRequest(token, 'goals:list', async () => {
+      const res = await apiRequest<FinancialGoal[]>('/goals');
+      writeCache(token, 'goals:list', res);
+      return res;
+    });
   },
 
   async create(goal: GoalFormData): Promise<FinancialGoal> {
-    return apiRequest<FinancialGoal>('/goals', {
+    const res = await apiRequest<FinancialGoal>('/goals', {
       method: 'POST',
       body: JSON.stringify(goal),
     });
+    invalidateCachePrefix('goals:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('ai:insights');
+    return res;
   },
 
   async update(id: string, goal: Partial<GoalFormData & { status: string }>): Promise<FinancialGoal> {
-    return apiRequest<FinancialGoal>(`/goals/${id}`, {
+    const res = await apiRequest<FinancialGoal>(`/goals/${id}`, {
       method: 'PUT',
       body: JSON.stringify(goal),
     });
+    invalidateCachePrefix('goals:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('ai:insights');
+    return res;
   },
 
   async addContribution(goalId: string, amount: number): Promise<FinancialGoal> {
-    return apiRequest<FinancialGoal>(`/goals/${goalId}/contribute`, {
+    const res = await apiRequest<FinancialGoal>(`/goals/${goalId}/contribute`, {
       method: 'POST',
       body: JSON.stringify({ amount }),
     });
+    invalidateCachePrefix('goals:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('ai:insights');
+    return res;
   },
 
   async delete(id: string): Promise<void> {
     await apiRequest(`/goals/${id}`, { method: 'DELETE' });
+    invalidateCachePrefix('goals:');
+    invalidateCachePrefix('dashboard:');
+    invalidateCachePrefix('ai:insights');
+  },
+};
+
+export interface SavedLoan {
+  id: string;
+  user_id: string;
+  name: string;
+  principal: number;
+  interest_rate: number;
+  tenure_months: number;
+  emi: number;
+  created_at: string;
+}
+
+export const loanService = {
+  getCachedList(): SavedLoan[] | null {
+    return readCache<SavedLoan[]>(getAuthToken(), 'loans:list');
+  },
+
+  async list(): Promise<SavedLoan[]> {
+    const token = getAuthToken();
+    return dedupeRequest(token, 'loans:list', async () => {
+      const res = await apiRequest<SavedLoan[]>('/loans');
+      writeCache(token, 'loans:list', res);
+      return res;
+    });
+  },
+
+  async create(payload: {
+    name: string;
+    principal: number;
+    interest_rate: number;
+    tenure_months: number;
+    emi: number;
+  }): Promise<SavedLoan> {
+    const res = await apiRequest<SavedLoan>('/loans', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    invalidateCachePrefix('loans:');
+    return res;
+  },
+
+  async delete(id: string): Promise<void> {
+    await apiRequest(`/loans/${id}`, { method: 'DELETE' });
+    invalidateCachePrefix('loans:');
   },
 };
 
@@ -400,8 +598,17 @@ export const goalService = {
 // Scenario Service
 // ============================================================
 export const scenarioService = {
+  getCachedList(): Scenario[] | null {
+    return readCache<Scenario[]>(getAuthToken(), 'scenarios:list');
+  },
+
   async list(): Promise<Scenario[]> {
-    return apiRequest<Scenario[]>('/scenarios');
+    const token = getAuthToken();
+    return dedupeRequest(token, 'scenarios:list', async () => {
+      const res = await apiRequest<Scenario[]>('/scenarios');
+      writeCache(token, 'scenarios:list', res);
+      return res;
+    });
   },
 
   async create(scenario: {
@@ -411,14 +618,17 @@ export const scenarioService = {
     modified: object;
     impact: object;
   }): Promise<Scenario> {
-    return apiRequest<Scenario>('/scenarios', {
+    const res = await apiRequest<Scenario>('/scenarios', {
       method: 'POST',
       body: JSON.stringify(scenario),
     });
+    invalidateCachePrefix('scenarios:');
+    return res;
   },
 
   async delete(id: string): Promise<void> {
     await apiRequest(`/scenarios/${id}`, { method: 'DELETE' });
+    invalidateCachePrefix('scenarios:');
   },
 };
 
@@ -467,12 +677,23 @@ export const chatService = {
 // Dashboard Service (FastAPI SQLite Deterministic Aggregation)
 // ============================================================
 export const dashboardService = {
+  getCached(startDate?: string, endDate?: string): DashboardData | null {
+    const key = `dashboard:${startDate || 'default'}:${endDate || 'default'}`;
+    return readCache<DashboardData>(getAuthToken(), key);
+  },
+
   async getData(startDate?: string, endDate?: string): Promise<DashboardData> {
-    const query = new URLSearchParams();
-    if (startDate) query.set('start_date', startDate);
-    if (endDate) query.set('end_date', endDate);
-    const qs = query.toString();
-    return apiRequest<DashboardData>(`/dashboard${qs ? `?${qs}` : ''}`);
+    const token = getAuthToken();
+    const key = `dashboard:${startDate || 'default'}:${endDate || 'default'}`;
+    return dedupeRequest(token, key, async () => {
+      const query = new URLSearchParams();
+      if (startDate) query.set('start_date', startDate);
+      if (endDate) query.set('end_date', endDate);
+      const qs = query.toString();
+      const res = await apiRequest<DashboardData>(`/dashboard${qs ? `?${qs}` : ''}`);
+      writeCache(token, key, res);
+      return res;
+    });
   },
 };
 
@@ -487,13 +708,28 @@ export interface SampleDataStatus {
 }
 
 export const sampleDataService = {
-  status: () => apiRequest<SampleDataStatus>('/sample-data/status'),
-  load: () =>
-    apiRequest<{ loaded: boolean; transactions_created: number; message: string }>('/sample-data/load', {
-      method: 'POST',
-    }),
-  clear: () =>
-    apiRequest<{ cleared: boolean; transactions_removed: number }>('/sample-data', {
+  getCachedStatus: () => readCache<SampleDataStatus>(getAuthToken(), 'sample_status'),
+  status: async () => {
+    const token = getAuthToken();
+    return dedupeRequest(token, 'sample_status', async () => {
+      const res = await apiRequest<SampleDataStatus>('/sample-data/status');
+      writeCache(token, 'sample_status', res);
+      return res;
+    });
+  },
+  load: async () => {
+    const res = await apiRequest<{ loaded: boolean; transactions_created: number; message: string }>(
+      '/sample-data/load',
+      { method: 'POST' }
+    );
+    invalidateCachePrefix();
+    return res;
+  },
+  clear: async () => {
+    const res = await apiRequest<{ cleared: boolean; transactions_removed: number }>('/sample-data', {
       method: 'DELETE',
-    }),
+    });
+    invalidateCachePrefix();
+    return res;
+  },
 };

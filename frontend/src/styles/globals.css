@@ -201,7 +201,7 @@
   }
 
   .glass-card {
-    @apply bg-[var(--card)]/90 backdrop-blur-xl border border-[var(--card-border)] rounded-2xl shadow-[var(--shadow-soft)];
+    @apply bg-[var(--card)]/92 backdrop-blur-md border border-[var(--card-border)] rounded-2xl shadow-[var(--shadow-soft)];
   }
 
   .glass-card-hover {

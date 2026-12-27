@@ -147,7 +147,7 @@ export function SlideOverDrawer({
             aria-hidden="true"
           />
 
-          {/* Drawer Panel (Desktop side drawer / Mobile full-screen sheet) */}
+          {/* Drawer Panel (Desktop right-side drawer / Mobile full-screen bottom sheet) */}
           <motion.div
             ref={panelRef}
             tabIndex={-1}
@@ -155,8 +155,12 @@ export function SlideOverDrawer({
             animate={{ x: 0 }}
             exit={reduceMotion ? undefined : { x: '100%' }}
             transition={{ type: 'spring', damping: 32, stiffness: 340, mass: 0.9 }}
-            className="relative z-10 flex h-full w-full flex-col bg-[var(--card)] text-[var(--text-primary)] shadow-2xl outline-none sm:max-w-[580px] sm:border-l sm:border-[var(--card-border)]"
+            className="relative z-10 flex h-full w-full flex-col bg-[var(--card)] text-[var(--text-primary)] shadow-2xl outline-none rounded-t-2xl sm:rounded-t-none sm:rounded-l-2xl sm:max-w-[580px] sm:border-l sm:border-[var(--card-border)]"
           >
+            {/* Mobile drag handle indicator */}
+            <div className="flex justify-center pt-2 sm:hidden" aria-hidden="true">
+              <span className="h-1 w-10 rounded-full bg-[var(--card-border)]" />
+            </div>
             {/* Sticky Header */}
             <div
               className={`shrink-0 border-b px-5 py-4 sm:px-6 ${

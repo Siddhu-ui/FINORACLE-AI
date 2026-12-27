@@ -21,7 +21,7 @@ export function SampleLedgerBanner({
   onUploadStatement,
   className = '',
 }: SampleLedgerBannerProps) {
-  const [status, setStatus] = useState<SampleDataStatus | null>(null);
+  const [status, setStatus] = useState<SampleDataStatus | null>(() => sampleDataService.getCachedStatus());
   const [busy, setBusy] = useState<'load' | 'clear' | null>(null);
   const [error, setError] = useState<string | null>(null);
 

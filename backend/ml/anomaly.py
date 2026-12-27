@@ -7,8 +7,8 @@ Always labels results as 'Unusual Spending'—never claims confirmed fraud.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from datetime import date
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from sklearn.ensemble import IsolationForest
@@ -18,35 +18,29 @@ from backend.services.finance_math import format_inr
 
 def _parse_date(val: Any) -> Optional[date]:
     try:
-        return datetime.strptime(str(val)[:10], "%Y-%m-%d").date()
+        return date.fromisoformat(str(val)[:10])
     except Exception:
         return None
 
 
 def _build_human_explanation(
     tx: Dict[str, Any],
-    all_expenses: List[Dict[str, Any]],
+    tx_date: Optional[date],
+    cat_entries: List[Tuple[Optional[str], float, Optional[date]]],
+    global_median: float,
 ) -> str:
     amount = float(tx.get("amount") or 0.0)
     category = str(tx.get("category") or "Other")
-    tx_date = _parse_date(tx.get("date"))
+    tx_id = tx.get("id")
 
-    # Compute 90-day category baseline (excluding the flagged transaction itself)
-    same_cat_90d = []
-    same_cat_all = []
-    all_other = []
-    for other in all_expenses:
-        if other is tx or (tx.get("id") and other.get("id") == tx.get("id")):
+    same_cat_90d: List[float] = []
+    same_cat_all: List[float] = []
+    for o_id, o_amt, o_date in cat_entries:
+        if tx_id and o_id == tx_id:
             continue
-        o_amt = float(other.get("amount") or 0.0)
-        if o_amt <= 0:
-            continue
-        all_other.append(o_amt)
-        if str(other.get("category") or "Other").lower() == category.lower():
-            same_cat_all.append(o_amt)
-            o_date = _parse_date(other.get("date"))
-            if tx_date and o_date and abs((tx_date - o_date).days) <= 90:
-                same_cat_90d.append(o_amt)
+        same_cat_all.append(o_amt)
+        if tx_date and o_date and abs((tx_date - o_date).days) <= 90:
+            same_cat_90d.append(o_amt)
 
     if len(same_cat_90d) >= 2:
         avg = float(np.mean(same_cat_90d))
@@ -66,14 +60,12 @@ def _build_human_explanation(
                 f"in {category} ({format_inr(avg)})."
             )
 
-    if all_other:
-        overall_median = float(np.median(all_other))
-        if overall_median > 0:
-            ratio = amount / overall_median
-            return (
-                f"{format_inr(amount)} in {category} is {ratio:.1f}× your typical expense "
-                f"transaction median ({format_inr(overall_median)})."
-            )
+    if global_median > 0:
+        ratio = amount / global_median
+        return (
+            f"{format_inr(amount)} in {category} is {ratio:.1f}× your typical expense "
+            f"transaction median ({format_inr(global_median)})."
+        )
 
     return f"{format_inr(amount)} in {category} stands out significantly from your recorded spending pattern."
 
@@ -99,10 +91,17 @@ def detect_unusual_spending(transactions: List[Dict[str, Any]]) -> Dict[str, Any
             "alerts": [],
         }
 
-    # Precompute category statistics
+    # Precompute category statistics & pre-parsed dates in a single O(N) pass
     cat_amounts: Dict[str, List[float]] = defaultdict(list)
+    cat_entries: Dict[str, List[Tuple[Optional[str], float, Optional[date]]]] = defaultdict(list)
+    parsed_dates: List[Optional[date]] = []
     for tx in expenses:
-        cat_amounts[str(tx.get("category") or "Other").lower()].append(float(tx.get("amount") or 0.0))
+        amt = float(tx.get("amount") or 0.0)
+        cat_key = str(tx.get("category") or "Other").lower()
+        p_date = _parse_date(tx.get("date"))
+        parsed_dates.append(p_date)
+        cat_amounts[cat_key].append(amt)
+        cat_entries[cat_key].append((tx.get("id"), amt, p_date))
 
     all_vals = np.array([float(tx.get("amount") or 0.0) for tx in expenses], dtype=float)
     global_median = float(np.median(all_vals))
@@ -140,19 +139,21 @@ def detect_unusual_spending(transactions: List[Dict[str, Any]]) -> Dict[str, Any
 
         X = np.array(features, dtype=float)
         model = IsolationForest(
-            n_estimators=150,
+            n_estimators=100,
+            max_samples=min(256, len(expenses)),
             contamination=min(0.15, max(0.05, 2.0 / len(expenses))),
             random_state=42,
         )
         preds = model.fit_predict(X)
         scores = model.decision_function(X)
 
-        for tx, pred, score, feat in zip(expenses, preds, scores, features):
+        for tx, p_date, pred, score, feat in zip(expenses, parsed_dates, preds, scores, features):
             amt = float(tx.get("amount") or 0.0)
             ratio = feat[1]
             robust_z = feat[2]
             # Only flag unusually HIGH spending (avoid flagging tiny ₹10 tea purchases as spending anomalies)
             if int(pred) == -1 and amt > global_median and (ratio >= 1.6 or robust_z >= 2.0):
+                cat_key = str(tx.get("category") or "Other").lower()
                 alerts.append(
                     {
                         "transaction_id": tx.get("id"),
@@ -164,12 +165,12 @@ def detect_unusual_spending(transactions: List[Dict[str, Any]]) -> Dict[str, Any
                         "severity": "high" if ratio >= 2.5 or robust_z >= 3.5 else "medium",
                         "ratio_to_baseline": round(float(ratio), 2),
                         "anomaly_score": round(float(score), 4),
-                        "explanation": _build_human_explanation(tx, expenses),
+                        "explanation": _build_human_explanation(tx, p_date, cat_entries[cat_key], global_median),
                     }
                 )
     else:
         method = "robust_iqr_zscore"
-        for tx in expenses:
+        for tx, p_date in zip(expenses, parsed_dates):
             amt = float(tx.get("amount") or 0.0)
             cat_key = str(tx.get("category") or "Other").lower()
             st = cat_stats[cat_key]
@@ -199,7 +200,7 @@ def detect_unusual_spending(transactions: List[Dict[str, Any]]) -> Dict[str, Any
                         "severity": "high" if ratio >= 2.5 or robust_z >= 3.5 else "medium",
                         "ratio_to_baseline": round(float(ratio), 2),
                         "anomaly_score": round(float(-robust_z), 4),
-                        "explanation": _build_human_explanation(tx, expenses),
+                        "explanation": _build_human_explanation(tx, p_date, cat_entries[cat_key], global_median),
                     }
                 )
 

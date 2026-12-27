@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useCallback, useRef } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import {
   Wallet,
@@ -16,11 +16,9 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { dashboardService, profileService, transactionService } from '@/services/api';
-import { StatCardSkeleton } from '@/components/ui';
+import { DashboardLayoutSkeleton } from '@/components/ui/fintech';
 import { SampleLedgerBanner } from '@/components/ai/SampleLedgerBanner';
 import { FinanceBentoGrid } from '@/components/dashboard/FinanceBentoGrid';
-import { NetCashFlowDrawer } from '@/components/dashboard/NetCashFlowDrawer';
-import { SavingsRateDrawer } from '@/components/dashboard/SavingsRateDrawer';
 import type {
   DashboardData,
   StatementImportResponse,
@@ -29,10 +27,23 @@ import type {
   UserProfile,
 } from '@/types';
 import { useNavigate } from 'react-router-dom';
-import { AddTransactionModal } from '@/components/modals/AddTransactionModal';
-import { IncomeSetupModal } from '@/components/modals/IncomeSetupModal';
-import { StatementImportModal } from '@/components/modals/StatementImportModal';
 import { formatCurrency } from '@/utils';
+
+const NetCashFlowDrawer = lazy(() =>
+  import('@/components/dashboard/NetCashFlowDrawer').then((m) => ({ default: m.NetCashFlowDrawer }))
+);
+const SavingsRateDrawer = lazy(() =>
+  import('@/components/dashboard/SavingsRateDrawer').then((m) => ({ default: m.SavingsRateDrawer }))
+);
+const AddTransactionModal = lazy(() =>
+  import('@/components/modals/AddTransactionModal').then((m) => ({ default: m.AddTransactionModal }))
+);
+const IncomeSetupModal = lazy(() =>
+  import('@/components/modals/IncomeSetupModal').then((m) => ({ default: m.IncomeSetupModal }))
+);
+const StatementImportModal = lazy(() =>
+  import('@/components/modals/StatementImportModal').then((m) => ({ default: m.StatementImportModal }))
+);
 
 type PeriodFilter = 'all_time' | 'this_month' | 'last_month' | 'last_3_months';
 
@@ -91,12 +102,23 @@ function getInitialHideBalances(): boolean {
 }
 
 export default function DashboardPage() {
-  const [data, setData] = useState<DashboardData | null>(null);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { user } = useAuth();
+  const navigate = useNavigate();
+  const reduceMotion = useReducedMotion();
+
   const [period, setPeriodState] = useState<PeriodFilter>(getInitialPeriod);
+  const initialBounds = getDateBoundsForPeriod(period);
+  const initialCachedDash = dashboardService.getCached(initialBounds.start, initialBounds.end);
+
+  const [data, setData] = useState<DashboardData | null>(initialCachedDash);
+  const [profile, setProfile] = useState<UserProfile | null>(
+    profileService.getCached() ?? user ?? null
+  );
+  const [loading, setLoading] = useState(!initialCachedDash);
   const [hideBalances, setHideBalances] = useState<boolean>(getInitialHideBalances);
-  const [savingsTarget, setSavingsTarget] = useState<number>(20);
+  const [savingsTarget, setSavingsTarget] = useState<number>(
+    initialCachedDash?.savings_rate_target ?? user?.savings_rate_target ?? 20
+  );
 
   // Modals & Progressive-Disclosure Drawers
   const [isAddTxnOpen, setIsAddTxnOpen] = useState(false);
@@ -137,24 +159,23 @@ export default function DashboardPage() {
     });
   }, []);
 
-  const { user } = useAuth();
-  const navigate = useNavigate();
-  const reduceMotion = useReducedMotion();
-
   const loadData = useCallback(async (overridePeriod?: PeriodFilter) => {
     const activePeriod = overridePeriod ?? period;
-    setLoading(true);
+    const { start, end } = getDateBoundsForPeriod(activePeriod);
+    const cached = dashboardService.getCached(start, end);
+    if (cached) {
+      // Instant render from user-scoped period cache; revalidate silently in background
+      setData(cached);
+      setSavingsTarget(cached.savings_rate_target ?? profile?.savings_rate_target ?? 20);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      const { start, end } = getDateBoundsForPeriod(activePeriod);
-      const [dashResult, profResult] = await Promise.all([
-        dashboardService.getData(start, end),
-        profileService.get(),
-      ]);
-
+      const dashResult = await dashboardService.getData(start, end);
       setData(dashResult);
-      setProfile(profResult);
       const persistedTarget =
-        dashResult.savings_rate_target ?? profResult?.savings_rate_target ?? 20;
+        dashResult.savings_rate_target ?? profile?.savings_rate_target ?? user?.savings_rate_target ?? 20;
       setSavingsTarget(persistedTarget);
       drawerCacheKeyRef.current = null;
     } catch (err) {
@@ -162,7 +183,7 @@ export default function DashboardPage() {
     } finally {
       setLoading(false);
     }
-  }, [period]);
+  }, [period, profile?.savings_rate_target, user?.savings_rate_target]);
 
   useEffect(() => {
     loadData();
@@ -450,19 +471,9 @@ export default function DashboardPage() {
         </div>
       )}
 
-      {/* 2. Loading State */}
+      {/* 2. Loading State (exact-dimension matched skeleton, only on cold load) */}
       {loading ? (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {Array.from({ length: 3 }).map((_, i) => (
-              <StatCardSkeleton key={i} />
-            ))}
-          </div>
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="skeleton h-[260px] rounded-2xl" />
-            <div className="skeleton h-[260px] rounded-2xl" />
-          </div>
-        </div>
+        <DashboardLayoutSkeleton />
       ) : !hasAnyFinancialActivity ? (
         /* 3. Empty State (Statement PDF Upload First — Zero Fabricated Data) */
         <motion.div
@@ -560,58 +571,76 @@ export default function DashboardPage() {
             onConfigureIncome={() => setIsIncomeModalOpen(true)}
           />
 
-          {/* Progressive-Disclosure Drawers (loaded on demand) */}
-          <NetCashFlowDrawer
-            open={activeDrawer === 'cashflow'}
-            onClose={() => setActiveDrawer(null)}
-            data={data!}
-            transactions={drawerTxns}
-            loadingTransactions={loadingDrawerTxns}
-            periodLabel={periodLabel}
-            hideBalances={hideBalances}
-            onOpenTransactionsPage={() => navigate('/transactions')}
-            onOpenScenariosPage={() => navigate('/scenarios')}
-          />
+          {/* Progressive-Disclosure Drawers (lazy-loaded & mounted strictly on demand) */}
+          {activeDrawer === 'cashflow' && (
+            <Suspense fallback={null}>
+              <NetCashFlowDrawer
+                open
+                onClose={() => setActiveDrawer(null)}
+                data={data!}
+                transactions={drawerTxns}
+                loadingTransactions={loadingDrawerTxns}
+                periodLabel={periodLabel}
+                hideBalances={hideBalances}
+                onOpenTransactionsPage={() => navigate('/transactions')}
+                onOpenScenariosPage={() => navigate('/scenarios')}
+              />
+            </Suspense>
+          )}
 
-          <SavingsRateDrawer
-            open={activeDrawer === 'savings'}
-            onClose={() => setActiveDrawer(null)}
-            data={data!}
-            transactions={drawerTxns}
-            loadingTransactions={loadingDrawerTxns}
-            periodLabel={periodLabel}
-            savingsTarget={savingsTarget}
-            onSaveTarget={handleSaveSavingsTarget}
-            onConfigureIncome={() => setIsIncomeModalOpen(true)}
-            onOpenGoalsPage={() => navigate('/goals')}
-            onGoalUpdated={() => {
-              void loadData();
-            }}
-          />
+          {activeDrawer === 'savings' && (
+            <Suspense fallback={null}>
+              <SavingsRateDrawer
+                open
+                onClose={() => setActiveDrawer(null)}
+                data={data!}
+                transactions={drawerTxns}
+                loadingTransactions={loadingDrawerTxns}
+                periodLabel={periodLabel}
+                savingsTarget={savingsTarget}
+                onSaveTarget={handleSaveSavingsTarget}
+                onConfigureIncome={() => setIsIncomeModalOpen(true)}
+                onOpenGoalsPage={() => navigate('/goals')}
+                onGoalUpdated={() => {
+                  void loadData();
+                }}
+              />
+            </Suspense>
+          )}
         </>
       )}
 
-      {/* Statement PDF Import Modal */}
-      <StatementImportModal
-        isOpen={isStatementModalOpen}
-        onClose={() => setIsStatementModalOpen(false)}
-        onImported={handleStatementImported}
-      />
+      {/* Lazy-loaded Modals */}
+      {isStatementModalOpen && (
+        <Suspense fallback={null}>
+          <StatementImportModal
+            isOpen={isStatementModalOpen}
+            onClose={() => setIsStatementModalOpen(false)}
+            onImported={handleStatementImported}
+          />
+        </Suspense>
+      )}
 
-      {/* Income Setup Modal */}
-      <IncomeSetupModal
-        isOpen={isIncomeModalOpen}
-        onClose={() => setIsIncomeModalOpen(false)}
-        onSaved={() => loadData()}
-        initialProfile={profile}
-      />
+      {isIncomeModalOpen && (
+        <Suspense fallback={null}>
+          <IncomeSetupModal
+            isOpen={isIncomeModalOpen}
+            onClose={() => setIsIncomeModalOpen(false)}
+            onSaved={() => loadData()}
+            initialProfile={profile}
+          />
+        </Suspense>
+      )}
 
-      {/* Add Transaction Modal */}
-      <AddTransactionModal
-        isOpen={isAddTxnOpen}
-        onClose={() => setIsAddTxnOpen(false)}
-        onSaved={() => loadData()}
-      />
+      {isAddTxnOpen && (
+        <Suspense fallback={null}>
+          <AddTransactionModal
+            isOpen={isAddTxnOpen}
+            onClose={() => setIsAddTxnOpen(false)}
+            onSaved={() => loadData()}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

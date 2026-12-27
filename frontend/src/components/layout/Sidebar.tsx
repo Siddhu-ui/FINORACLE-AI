@@ -36,7 +36,7 @@ const navItems: NavItem[] = [
   { label: 'Budgets', path: '/budgets', icon: PiggyBank },
   { label: 'Goal Guardian', path: '/goals', icon: Target },
   { label: 'What-If Simulator', path: '/scenarios', icon: FlaskConical },
-  { label: 'Loan Analyzer', path: '/loans', icon: Calculator },
+  { label: 'Loan & EMI Calculator', path: '/loans', icon: Calculator },
   { label: 'AI Copilot & RAG', path: '/assistant', icon: MessageSquareText, badge: 'AI' },
   { label: 'AI Insights', path: '/insights', icon: Activity, badge: 'ML' },
   { label: 'Reports', path: '/reports', icon: FileText },

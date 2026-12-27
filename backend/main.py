@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict
@@ -16,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.config import describe_key_format, get_settings
 from backend.db.database import get_db_path, init_db, list_tables
 from backend.llm.provider import LLMNotConfiguredError, LLMProviderError, get_llm_provider
-from backend.ml.classifier import CATEGORIES, load_benchmark_dataset
+from backend.ml.classifier import CATEGORIES, _get_base_ml_pipeline, load_benchmark_dataset
 from backend.rag.vector_store import LocalVectorStore
 from backend.routes import ai, assistant, auth_router, crud_router, intelligence, loans, scenarios
 
@@ -30,6 +31,8 @@ async def lifespan(_app: FastAPI):
     # 2. Auto-seed curated authoritative Indian finance RAG knowledge if empty
     store = LocalVectorStore()
     store.ensure_seeded(compute_embeddings=get_settings().is_embedding_configured)
+    # 3. Pre-warm reusable base ML pipeline once per process in a background daemon thread
+    threading.Thread(target=_get_base_ml_pipeline, daemon=True, name="ml-base-warmup").start()
     yield
 
 

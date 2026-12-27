@@ -1,463 +1,898 @@
-import React, { useState, useMemo } from 'react';
-import { motion } from 'framer-motion';
-import { useForm } from 'react-hook-form';
-import { zodResolver } from '@hookform/resolvers/zod';
-import { z } from 'zod';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
+  Bookmark,
+  BookmarkCheck,
   Calculator,
-  Percent,
-  Calendar,
-  DollarSign,
-  TrendingDown,
-  PieChart as PieIcon,
-  Table as TableIcon,
-  Sparkles,
-  Zap,
+  Car,
+  ChevronDown,
+  ChevronUp,
+  GraduationCap,
+  Home,
   Info,
-} from 'lucide-react';
-import {
-  ResponsiveContainer,
+  Loader2,
   PieChart,
-  Pie,
-  Cell,
-  Tooltip as RechartsTooltip,
-  AreaChart,
-  Area,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Legend,
-} from 'recharts';
-import { Card, PageHeader, Badge } from '@/components/ui';
-import { formatCurrency, formatPercent } from '@/utils';
-import type { AmortizationEntry } from '@/types';
+  RotateCcw,
+  Scale,
+  ShieldCheck,
+  Sliders,
+  Smartphone,
+  Table as TableIcon,
+  Trash2,
+  User,
+  Wallet,
+  Zap,
+} from 'lucide-react';
+import { Badge, ConfirmDialog } from '@/components/ui';
+import { EmeraldWalletCard, FrostedCard } from '@/components/ui/fintech';
+import {
+  dashboardService,
+  loanService,
+  profileService,
+  type SavedLoan,
+} from '@/services/api';
+import { formatCompact, formatCurrency } from '@/utils';
+import {
+  calculateLoanMetrics,
+  evaluateEmiAffordability,
+  LOAN_TYPE_CONFIGS,
+  type LoanCalculationResult,
+  type LoanTypeId,
+} from '@/utils/financeCalculators';
+import type { LoanDrawerTab } from '@/components/loans/LoanDetailsDrawer';
 
-const loanSchema = z.object({
-  principal: z.number().positive('Principal must be positive'),
-  annual_rate: z.number().min(0.1, 'Rate must be > 0.1%').max(100, 'Rate must be reasonable'),
-  tenure_years: z.number().min(0.5, 'Tenure must be at least 6 months').max(40, 'Max tenure 40 years'),
-  processing_fee_percent: z.number().min(0).max(10).default(0.5),
-  extra_monthly_prepayment: z.number().min(0).default(0),
-});
+const LoanDetailsDrawer = lazy(() => import('@/components/loans/LoanDetailsDrawer'));
 
-type LoanFormValues = z.infer<typeof loanSchema>;
-
-const tooltipStyle = {
-  contentStyle: {
-    backgroundColor: 'var(--card)',
-    border: '1px solid var(--card-border)',
-    borderRadius: '8px',
-    fontSize: '12px',
-    color: 'var(--text-primary)',
-  },
+const LOAN_TYPE_ICONS: Record<LoanTypeId, React.ElementType> = {
+  home: Home,
+  vehicle: Car,
+  education: GraduationCap,
+  personal: User,
+  product: Smartphone,
+  custom: Sliders,
 };
 
 export default function LoansPage() {
-  const [activeTab, setActiveTab] = useState<'schedule' | 'prepayment'>('schedule');
+  // Empty, user-controlled inputs — zero auto-populated loan values
+  const [loanType, setLoanType] = useState<LoanTypeId>('home');
+  const [amountInput, setAmountInput] = useState<string>('');
+  const [rateInput, setRateInput] = useState<string>('');
+  const [durationInput, setDurationInput] = useState<string>('');
+  const [durationUnit, setDurationUnit] = useState<'years' | 'months'>('years');
 
-  const {
-    register,
-    watch,
-    formState: { errors },
-  } = useForm<LoanFormValues>({
-    resolver: zodResolver(loanSchema),
-    defaultValues: {
-      principal: 2500000,
-      annual_rate: 8.5,
-      tenure_years: 15,
-      processing_fee_percent: 0.5,
-      extra_monthly_prepayment: 0,
-    },
-  });
+  // Expandable Advanced Options (hidden by default)
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showSliders, setShowSliders] = useState(false);
+  const [processingFeeInput, setProcessingFeeInput] = useState<string>('');
+  const [extraPrepayInput, setExtraPrepayInput] = useState<string>('');
 
-  const values = watch();
-  const principal = Number(values.principal) || 0;
-  const annualRate = Number(values.annual_rate) || 0;
-  const tenureYears = Number(values.tenure_years) || 0;
-  const processingFeePercent = Number(values.processing_fee_percent) || 0;
-  const extraPrepayment = Number(values.extra_monthly_prepayment) || 0;
+  // Calculated result state (only populated after valid user input + Calculate)
+  const [calculated, setCalculated] = useState<LoanCalculationResult | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
-  // Calculation Engine
-  const calculation = useMemo(() => {
-    if (principal <= 0 || annualRate <= 0 || tenureYears <= 0) {
-      return null;
+  // Progressive-disclosure drawer
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<LoanDrawerTab>('schedule');
+
+  // Affordability check (user-controlled; explicit opt-in to load real ledger data)
+  const [affordIncomeInput, setAffordIncomeInput] = useState<string>('');
+  const [affordExpenseInput, setAffordExpenseInput] = useState<string>('');
+  const [affordSourceNote, setAffordSourceNote] = useState<string | null>(null);
+  const [loadingLedgerForAfford, setLoadingLedgerForAfford] = useState(false);
+
+  // Explicit Save & Manage Custom Loans (existing /api/loans backend)
+  const [savedLoans, setSavedLoans] = useState<SavedLoan[]>(() => loanService.getCachedList() ?? []);
+  const [showSaveForm, setShowSaveForm] = useState(false);
+  const [loanNameInput, setLoanNameInput] = useState('');
+  const [savingLoan, setSavingLoan] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SavedLoan | null>(null);
+
+  const activeConfig = useMemo(
+    () => LOAN_TYPE_CONFIGS.find((c) => c.id === loanType) || LOAN_TYPE_CONFIGS[0],
+    [loanType]
+  );
+
+  useEffect(() => {
+    loanService
+      .list()
+      .then(setSavedLoans)
+      .catch(() => {});
+  }, []);
+
+  const existingSavedEmis = useMemo(
+    () => savedLoans.reduce((sum, l) => sum + (Number(l.emi) || 0), 0),
+    [savedLoans]
+  );
+
+  function parseNumeric(raw: string): number {
+    const cleaned = raw.replace(/,/g, '').trim();
+    if (!cleaned) return NaN;
+    return Number(cleaned);
+  }
+
+  function handleSelectLoanType(id: LoanTypeId) {
+    setLoanType(id);
+    const cfg = LOAN_TYPE_CONFIGS.find((c) => c.id === id);
+    if (cfg && !durationInput.trim()) {
+      setDurationUnit(cfg.defaultUnit);
+    }
+    setFormError(null);
+  }
+
+  function computeFromCurrentInputs(overridePrepay?: number) {
+    setFormError(null);
+    const principal = parseNumeric(amountInput);
+    const annualRate = rateInput.trim() === '' ? NaN : parseNumeric(rateInput);
+    const durationNum = parseNumeric(durationInput);
+
+    if (!Number.isFinite(principal) || principal <= 0) {
+      setFormError('Enter a valid loan amount greater than ₹0.');
+      return;
+    }
+    if (!Number.isFinite(annualRate) || annualRate < 0 || annualRate > 100) {
+      setFormError('Enter an annual interest rate between 0% (No-Cost EMI) and 100%.');
+      return;
+    }
+    if (!Number.isFinite(durationNum) || durationNum <= 0) {
+      setFormError('Enter a valid repayment duration.');
+      return;
     }
 
-    const n = Math.round(tenureYears * 12);
-    const r = annualRate / 12 / 100;
+    const tenureMonths =
+      durationUnit === 'years' ? Math.round(durationNum * 12) : Math.round(durationNum);
+    if (tenureMonths < 1 || tenureMonths > 600) {
+      setFormError('Repayment duration must be between 1 month and 50 years (600 months).');
+      return;
+    }
 
-    // Standard EMI formula: P * r * (1 + r)^n / ((1 + r)^n - 1)
-    const factor = Math.pow(1 + r, n);
-    const emi = (principal * r * factor) / (factor - 1);
+    const procFee = processingFeeInput.trim() ? Math.max(0, Number(processingFeeInput) || 0) : 0;
+    const extraPrepay =
+      overridePrepay !== undefined
+        ? overridePrepay
+        : extraPrepayInput.trim()
+          ? Math.max(0, Number(extraPrepayInput) || 0)
+          : 0;
 
-    const processingFee = (principal * processingFeePercent) / 100;
-    const totalStandardPayment = emi * n;
-    const totalStandardInterest = totalStandardPayment - principal;
+    const res = calculateLoanMetrics({
+      principal,
+      annualRate,
+      tenureMonths,
+      processingFeePercent: procFee,
+      extraMonthlyPrepayment: extraPrepay,
+    });
 
-    // Build standard amortization
-    let balance = principal;
-    const amortization: AmortizationEntry[] = [];
-    const yearlyTrend: { year: number; balance: number; interestPaid: number; principalPaid: number }[] = [];
+    if (!res) {
+      setFormError('Please verify your inputs and try again.');
+      return;
+    }
+    setCalculated(res);
+    setShowSaveForm(false);
+    setSaveNotice(null);
+  }
 
-    let cumInterest = 0;
-    let cumPrincipal = 0;
+  function handleCalculateSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    computeFromCurrentInputs();
+  }
 
-    for (let m = 1; m <= n; m++) {
-      const interestForMonth = balance * r;
-      const principalForMonth = emi - interestForMonth;
-      balance = Math.max(0, balance - principalForMonth);
+  function handleReset() {
+    setAmountInput('');
+    setRateInput('');
+    setDurationInput('');
+    setProcessingFeeInput('');
+    setExtraPrepayInput('');
+    setCalculated(null);
+    setFormError(null);
+    setShowSaveForm(false);
+    setSaveNotice(null);
+  }
 
-      cumInterest += interestForMonth;
-      cumPrincipal += principalForMonth;
+  function openDrawerAt(tab: LoanDrawerTab) {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
+  }
 
-      amortization.push({
-        month: m,
-        emi: Math.round(emi),
-        principal: Math.round(principalForMonth),
-        interest: Math.round(interestForMonth),
-        balance: Math.round(balance),
+  async function handleLoadLedgerForAffordability() {
+    setLoadingLedgerForAfford(true);
+    try {
+      const [profile, dash] = await Promise.all([
+        profileService.get(),
+        dashboardService.getData('2000-01-01', '2099-12-31'),
+      ]);
+      const monthCount = Math.max(1, dash.income_vs_expenses.length || 1);
+      const avgMonthlyIncome =
+        dash.total_income > 0
+          ? Math.round(dash.total_income / monthCount)
+          : Math.round(profile?.monthly_income || 0);
+      const avgMonthlyExpenses =
+        dash.total_expenses > 0 ? Math.round(dash.total_expenses / monthCount) : 0;
+
+      if (avgMonthlyIncome > 0) setAffordIncomeInput(String(avgMonthlyIncome));
+      if (avgMonthlyExpenses > 0) setAffordExpenseInput(String(avgMonthlyExpenses));
+      setAffordSourceNote(
+        dash.total_income > 0 || dash.total_expenses > 0
+          ? 'Loaded average monthly figures from your recorded FinOracle ledger.'
+          : profile?.monthly_income
+            ? 'Loaded planned monthly income from your FinOracle profile.'
+            : 'No recorded income found yet — enter your monthly income manually.'
+      );
+    } catch {
+      setAffordSourceNote('Could not fetch ledger data — enter your monthly income manually.');
+    } finally {
+      setLoadingLedgerForAfford(false);
+    }
+  }
+
+  async function handleSaveLoan(e: React.FormEvent) {
+    e.preventDefault();
+    if (!calculated) return;
+    const cleanName = loanNameInput.trim() || `${activeConfig.label} Loan`;
+    setSavingLoan(true);
+    try {
+      const created = await loanService.create({
+        name: cleanName,
+        principal: calculated.principal,
+        interest_rate: calculated.annualRate,
+        tenure_months: calculated.tenureMonths,
+        emi: calculated.emi,
       });
-
-      if (m % 12 === 0 || m === n) {
-        yearlyTrend.push({
-          year: Math.ceil(m / 12),
-          balance: Math.round(balance),
-          interestPaid: Math.round(cumInterest),
-          principalPaid: Math.round(cumPrincipal),
-        });
-      }
+      setSavedLoans((prev) => [created, ...prev]);
+      setShowSaveForm(false);
+      setLoanNameInput('');
+      setSaveNotice(`Saved "${created.name}" to your loan list (not added to transactions).`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to save loan.');
+    } finally {
+      setSavingLoan(false);
     }
+  }
 
-    // Prepayment simulation
-    let prepayBalance = principal;
-    let prepayMonths = 0;
-    let prepayTotalInterest = 0;
-    const prepayEmi = emi + extraPrepayment;
+  async function handleDeleteSavedLoan() {
+    if (!deleteTarget) return;
+    try {
+      await loanService.delete(deleteTarget.id);
+      setSavedLoans((prev) => prev.filter((l) => l.id !== deleteTarget.id));
+      setDeleteTarget(null);
+    } catch (err) {
+      console.error('Failed to delete saved loan:', err);
+    }
+  }
 
-    if (extraPrepayment > 0) {
-      while (prepayBalance > 0 && prepayMonths < n) {
-        prepayMonths++;
-        const interest = prepayBalance * r;
-        prepayTotalInterest += interest;
-        const princ = Math.min(prepayBalance, prepayEmi - interest);
-        prepayBalance = Math.max(0, prepayBalance - princ);
-      }
+  function handleLoadSavedLoan(loan: SavedLoan) {
+    setLoanType('custom');
+    setAmountInput(String(loan.principal));
+    setRateInput(String(loan.interest_rate));
+    if (loan.tenure_months % 12 === 0 && loan.tenure_months >= 12) {
+      setDurationUnit('years');
+      setDurationInput(String(loan.tenure_months / 12));
     } else {
-      prepayMonths = n;
-      prepayTotalInterest = totalStandardInterest;
+      setDurationUnit('months');
+      setDurationInput(String(loan.tenure_months));
     }
+    setProcessingFeeInput('');
+    setExtraPrepayInput('');
+    const res = calculateLoanMetrics({
+      principal: loan.principal,
+      annualRate: loan.interest_rate,
+      tenureMonths: loan.tenure_months,
+    });
+    setCalculated(res);
+    setFormError(null);
+  }
 
-    const interestSaved = Math.max(0, totalStandardInterest - prepayTotalInterest);
-    const monthsSaved = Math.max(0, n - prepayMonths);
+  const affordability = useMemo(() => {
+    if (!calculated) return null;
+    return evaluateEmiAffordability({
+      newEmi: calculated.emi,
+      monthlyIncome: Math.max(0, Number(affordIncomeInput) || 0),
+      monthlyExpenses: Math.max(0, Number(affordExpenseInput) || 0),
+      existingEmis: existingSavedEmis,
+    });
+  }, [calculated, affordIncomeInput, affordExpenseInput, existingSavedEmis]);
 
-    return {
-      emi: Math.round(emi),
-      totalInterest: Math.round(totalStandardInterest),
-      totalRepayment: Math.round(totalStandardPayment),
-      processingFee: Math.round(processingFee),
-      effectiveCost: Math.round(totalStandardPayment + processingFee),
-      amortization,
-      yearlyTrend,
-      prepay: {
-        months: prepayMonths,
-        totalInterest: Math.round(prepayTotalInterest),
-        interestSaved: Math.round(interestSaved),
-        monthsSaved,
-      },
-    };
-  }, [principal, annualRate, tenureYears, processingFeePercent, extraPrepayment]);
+  const parsedAmountPreview = parseNumeric(amountInput);
 
-  const pieData = calculation
-    ? [
-        { name: 'Principal Amount', value: principal, color: 'var(--primary)' },
-        { name: 'Total Interest', value: calculation.totalInterest, color: 'var(--negative)' },
-      ]
-    : [];
+  const formatTenureLabel = (months: number) => {
+    const yrs = Math.floor(months / 12);
+    const rem = months % 12;
+    if (yrs === 0) return `${rem} mo`;
+    if (rem === 0) return `${yrs} yr${yrs === 1 ? '' : 's'}`;
+    return `${yrs}y ${rem}m`;
+  };
 
   return (
-    <div className="space-y-8">
-      <PageHeader
-        title="Loan Analyzer & Simulator"
-        subtitle="Compute exact EMIs, inspect full amortization schedules, and evaluate accelerated prepayment savings"
-      />
-
-      {/* Main Grid: Controls on Left, Metrics & Charts on Right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-        {/* Left Parameter Panel (5 cols) */}
-        <div className="lg:col-span-5 space-y-6">
-          <Card className="p-6">
-            <h3 className="text-base font-bold text-text-primary mb-4 flex items-center gap-2">
-              <Calculator className="w-5 h-5 text-primary" /> Loan Parameters
-            </h3>
-
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-text-secondary mb-1.5 uppercase">
-                  Loan Principal Amount (₹)
-                </label>
-                <div className="relative">
-                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-text-muted text-sm font-semibold">₹</span>
-                  <input
-                    type="number"
-                    step="10000"
-                    {...register('principal', { valueAsNumber: true })}
-                    className="input-field w-full pl-8 font-semibold text-base"
-                  />
-                </div>
-                {errors.principal && <p className="text-xs text-negative mt-1">{errors.principal.message}</p>}
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-text-secondary mb-1.5 uppercase">
-                    Interest Rate (% p.a.)
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="number"
-                      step="0.05"
-                      {...register('annual_rate', { valueAsNumber: true })}
-                      className="input-field w-full pr-8"
-                    />
-                    <Percent className="w-4 h-4 text-text-muted absolute right-3 top-1/2 -translate-y-1/2" />
-                  </div>
-                  {errors.annual_rate && <p className="text-xs text-negative mt-1">{errors.annual_rate.message}</p>}
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-text-secondary mb-1.5 uppercase">
-                    Tenure (Years)
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="number"
-                      step="1"
-                      {...register('tenure_years', { valueAsNumber: true })}
-                      className="input-field w-full pr-8"
-                    />
-                    <Calendar className="w-4 h-4 text-text-muted absolute right-3 top-1/2 -translate-y-1/2" />
-                  </div>
-                  {errors.tenure_years && <p className="text-xs text-negative mt-1">{errors.tenure_years.message}</p>}
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-text-secondary mb-1.5 uppercase">
-                  Processing Fee (% of Loan)
-                </label>
-                <div className="relative">
-                  <input
-                    type="number"
-                    step="0.1"
-                    {...register('processing_fee_percent', { valueAsNumber: true })}
-                    className="input-field w-full pr-8"
-                  />
-                  <Percent className="w-4 h-4 text-text-muted absolute right-3 top-1/2 -translate-y-1/2" />
-                </div>
-              </div>
-
-              {/* Prepayment Accelerator Box */}
-              <div className="bg-primary/5 border border-primary/20 rounded-2xl p-4 space-y-2 mt-4">
-                <div className="flex items-center gap-2">
-                  <Zap className="w-4 h-4 text-primary" />
-                  <span className="text-xs font-bold text-primary uppercase tracking-wider">
-                    Prepayment Accelerator
-                  </span>
-                </div>
-                <p className="text-xs text-text-secondary">
-                  Simulate adding an extra monthly payment towards your principal:
-                </p>
-                <div className="relative mt-2">
-                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-text-muted text-xs">₹</span>
-                  <input
-                    type="number"
-                    step="1000"
-                    {...register('extra_monthly_prepayment', { valueAsNumber: true })}
-                    placeholder="Extra amount / month"
-                    className="input-field w-full pl-7 text-sm"
-                  />
-                </div>
-              </div>
-            </div>
-          </Card>
+    <div className="space-y-6 min-w-0 w-full">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-card-border/60">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold text-text-primary tracking-tight">
+            Loan &amp; EMI Calculator
+          </h1>
+          <p className="text-xs sm:text-sm text-text-secondary mt-0.5">
+            Calculate exact monthly EMIs for home, education, personal, or 0% no-cost product plans — with schedules &amp; comparisons on demand.
+          </p>
         </div>
+      </div>
 
-        {/* Right Output Panel (7 cols) */}
-        <div className="lg:col-span-7 space-y-6">
-          {calculation && (
-            <>
-              {/* Key Results Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <Card className="p-4 border-l-4 border-l-primary">
-                  <span className="text-xs font-medium text-text-muted uppercase">Monthly EMI</span>
-                  <p className="text-2xl font-bold text-primary mt-1">
-                    {formatCurrency(calculation.emi)}
-                  </p>
-                  <p className="text-[11px] text-text-muted mt-0.5">Fixed monthly obligation</p>
-                </Card>
+      {/* Compact Selectable Loan Types */}
+      <div className="flex flex-wrap gap-2" role="group" aria-label="Select loan type">
+        {LOAN_TYPE_CONFIGS.map((cfg) => {
+          const Icon = LOAN_TYPE_ICONS[cfg.id];
+          const active = loanType === cfg.id;
+          return (
+            <button
+              key={cfg.id}
+              type="button"
+              onClick={() => handleSelectLoanType(cfg.id)}
+              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                active
+                  ? 'border-primary bg-primary text-white shadow-sm'
+                  : 'border-card-border bg-[var(--card)] text-text-secondary hover:border-primary/45 hover:text-text-primary'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{cfg.label}</span>
+            </button>
+          );
+        })}
+      </div>
 
-                <Card className="p-4 border-l-4 border-l-secondary">
-                  <span className="text-xs font-medium text-text-muted uppercase">Total Interest</span>
-                  <p className="text-2xl font-bold text-secondary mt-1">
-                    {formatCurrency(calculation.totalInterest)}
-                  </p>
-                  <p className="text-[11px] text-text-muted mt-0.5">
-                    {formatPercent((calculation.totalInterest / principal) * 100)} of principal
-                  </p>
-                </Card>
-
-                <Card className="p-4 border-l-4 border-l-accent">
-                  <span className="text-xs font-medium text-text-muted uppercase">Total Repayment</span>
-                  <p className="text-2xl font-bold text-text-primary mt-1">
-                    {formatCurrency(calculation.totalRepayment)}
-                  </p>
-                  <p className="text-[11px] text-text-muted mt-0.5">Principal + Interest</p>
-                </Card>
+      {/* Main Two-Column Layout */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+        {/* Left: Minimal User-Controlled Form (5 cols) */}
+        <FrostedCard className="lg:col-span-5">
+          <form onSubmit={handleCalculateSubmit} className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-text-primary flex items-center gap-2">
+                  <Calculator className="h-4 w-4 text-primary" />
+                  <span>{activeConfig.label} EMI Inputs</span>
+                </h2>
+                <p className="text-[11px] text-text-muted mt-0.5">{activeConfig.shortHint}</p>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowSliders((v) => !v)}
+                className="text-[11px] font-semibold text-primary hover:underline"
+              >
+                {showSliders ? 'Hide sliders' : 'Show sliders'}
+              </button>
+            </div>
 
-              {/* Prepayment Impact Banner (if active) */}
-              {extraPrepayment > 0 && calculation.prepay.interestSaved > 0 && (
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.98 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  className="bg-gradient-to-r from-positive/10 to-primary/10 border border-positive/30 rounded-2xl p-4 flex items-center justify-between gap-4"
+            {formError && (
+              <div className="rounded-xl border border-negative/30 bg-negative/10 px-3 py-2.5 text-xs text-negative">
+                {formError}
+              </div>
+            )}
+
+            {/* Loan Amount */}
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label
+                  htmlFor="loan-amount-input"
+                  className="text-xs font-semibold text-text-secondary"
                 >
-                  <div className="space-y-0.5">
-                    <h4 className="text-sm font-bold text-positive flex items-center gap-1.5">
-                      <Sparkles className="w-4 h-4" /> Prepayment Impact
-                    </h4>
-                    <p className="text-xs text-text-secondary">
-                      By paying an extra <strong>{formatCurrency(extraPrepayment)}/month</strong>, you finish{' '}
-                      <strong>{Math.floor(calculation.prepay.monthsSaved / 12)} years {calculation.prepay.monthsSaved % 12} months</strong> earlier!
-                    </p>
-                  </div>
-                  <div className="text-right flex-shrink-0">
-                    <span className="text-xs text-text-muted block">Total Interest Saved</span>
-                    <span className="text-lg font-bold text-positive">
-                      {formatCurrency(calculation.prepay.interestSaved)}
-                    </span>
-                  </div>
-                </motion.div>
-              )}
-
-              {/* Visual Breakdown: Pie & Area Chart */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <Card className="p-4">
-                  <h4 className="text-xs font-bold text-text-muted uppercase mb-2 flex items-center gap-1.5">
-                    <PieIcon className="w-4 h-4 text-primary" /> Principal vs Interest
-                  </h4>
-                  <div className="h-[180px]">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={pieData}
-                          dataKey="value"
-                          nameKey="name"
-                          cx="50%"
-                          cy="50%"
-                          innerRadius={50}
-                          outerRadius={75}
-                          paddingAngle={3}
-                        >
-                          {pieData.map((entry, index) => (
-                            <Cell key={`cell-${index}`} fill={entry.color} />
-                          ))}
-                        </Pie>
-                        <RechartsTooltip
-                          formatter={(v: number) => formatCurrency(v)}
-                          {...tooltipStyle}
-                        />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                  <div className="flex justify-around text-xs mt-1 pt-2 border-t border-card-border">
-                    <div className="flex items-center gap-1.5">
-                      <div className="w-2.5 h-2.5 rounded-full bg-primary" />
-                      <span className="text-text-muted">Principal ({formatPercent((principal / calculation.totalRepayment) * 100)})</span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <div className="w-2.5 h-2.5 rounded-full bg-secondary" />
-                      <span className="text-text-muted">Interest ({formatPercent((calculation.totalInterest / calculation.totalRepayment) * 100)})</span>
-                    </div>
-                  </div>
-                </Card>
-
-                <Card className="p-4">
-                  <h4 className="text-xs font-bold text-text-muted uppercase mb-2 flex items-center gap-1.5">
-                    <TrendingDown className="w-4 h-4 text-secondary" /> Balance Payoff Curve
-                  </h4>
-                  <div className="h-[180px]">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={calculation.yearlyTrend}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="var(--card-border)" />
-                        <XAxis dataKey="year" stroke="var(--text-muted)" tick={{ fontSize: 10 }} unit="y" />
-                        <YAxis
-                          stroke="var(--text-muted)"
-                          tick={{ fontSize: 10 }}
-                          tickFormatter={(v) => `₹${(v / 100000).toFixed(0)}L`}
-                        />
-                        <RechartsTooltip
-                          formatter={(v: number) => formatCurrency(v)}
-                          labelFormatter={(l) => `Year ${l}`}
-                          {...tooltipStyle}
-                        />
-                        <Area
-                          type="monotone"
-                          dataKey="balance"
-                          stroke="var(--primary)"
-                          fill="url(#primaryGrad)"
-                          fillOpacity={0.2}
-                          name="Remaining Balance"
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
-                </Card>
+                  Loan Amount (₹)
+                </label>
+                {Number.isFinite(parsedAmountPreview) && parsedAmountPreview > 0 && (
+                  <span className="text-[11px] font-semibold tabular-nums text-primary">
+                    {formatCurrency(parsedAmountPreview)} ({formatCompact(parsedAmountPreview)})
+                  </span>
+                )}
               </div>
+              <div className="relative">
+                <span className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-bold text-text-muted">
+                  ₹
+                </span>
+                <input
+                  id="loan-amount-input"
+                  type="number"
+                  min={1}
+                  step="any"
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder={activeConfig.amountPlaceholder}
+                  className="input-field py-2.5 pl-8 text-sm font-semibold tabular-nums"
+                />
+              </div>
+              {showSliders && (
+                <input
+                  type="range"
+                  aria-label="Loan amount slider"
+                  min={1000}
+                  max={activeConfig.sliderAmountMax}
+                  step={activeConfig.sliderAmountStep}
+                  value={Number.isFinite(parsedAmountPreview) && parsedAmountPreview > 0 ? Math.min(activeConfig.sliderAmountMax, parsedAmountPreview) : 1000}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  className="mt-2 w-full accent-primary cursor-pointer"
+                />
+              )}
+            </div>
+
+            {/* Annual Interest Rate (0% supported!) */}
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label
+                  htmlFor="loan-rate-input"
+                  className="text-xs font-semibold text-text-secondary"
+                >
+                  Annual Interest Rate (% p.a.)
+                </label>
+                <span className="text-[11px] text-text-muted">Enter 0 for No-Cost EMI</span>
+              </div>
+              <div className="relative">
+                <input
+                  id="loan-rate-input"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.05}
+                  value={rateInput}
+                  onChange={(e) => setRateInput(e.target.value)}
+                  placeholder={activeConfig.ratePlaceholder}
+                  className="input-field py-2.5 pr-9 text-sm font-semibold tabular-nums"
+                />
+                <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-text-muted">
+                  %
+                </span>
+              </div>
+              {showSliders && (
+                <input
+                  type="range"
+                  aria-label="Annual interest rate slider"
+                  min={0}
+                  max={activeConfig.sliderRateMax}
+                  step={0.25}
+                  value={rateInput !== '' && Number.isFinite(Number(rateInput)) ? Math.min(activeConfig.sliderRateMax, Number(rateInput)) : 0}
+                  onChange={(e) => setRateInput(e.target.value)}
+                  className="mt-2 w-full accent-primary cursor-pointer"
+                />
+              )}
+            </div>
+
+            {/* Repayment Duration + Months/Years Toggle */}
+            <div>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label
+                  htmlFor="loan-duration-input"
+                  className="text-xs font-semibold text-text-secondary"
+                >
+                  Repayment Duration
+                </label>
+                <div className="inline-flex rounded-lg border border-card-border bg-[var(--bg)] p-0.5 text-[11px]">
+                  {(['months', 'years'] as const).map((unit) => (
+                    <button
+                      key={unit}
+                      type="button"
+                      onClick={() => setDurationUnit(unit)}
+                      className={`rounded-md px-2.5 py-0.5 font-semibold capitalize transition-colors ${
+                        durationUnit === unit
+                          ? 'bg-primary text-white'
+                          : 'text-text-secondary hover:text-text-primary'
+                      }`}
+                    >
+                      {unit}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                id="loan-duration-input"
+                type="number"
+                min={1}
+                max={durationUnit === 'years' ? 50 : 600}
+                step={durationUnit === 'years' ? 0.5 : 1}
+                value={durationInput}
+                onChange={(e) => setDurationInput(e.target.value)}
+                placeholder={activeConfig.durationPlaceholder}
+                className="input-field py-2.5 text-sm font-semibold tabular-nums"
+              />
+              {showSliders && (
+                <input
+                  type="range"
+                  aria-label="Repayment duration slider"
+                  min={1}
+                  max={
+                    durationUnit === 'years'
+                      ? activeConfig.sliderDurationMaxYears
+                      : activeConfig.sliderDurationMaxMonths
+                  }
+                  step={1}
+                  value={
+                    durationInput !== '' && Number.isFinite(Number(durationInput))
+                      ? Math.max(1, Number(durationInput))
+                      : 1
+                  }
+                  onChange={(e) => setDurationInput(e.target.value)}
+                  className="mt-2 w-full accent-primary cursor-pointer"
+                />
+              )}
+            </div>
+
+            {/* Expandable Advanced Options */}
+            <div className="rounded-xl border border-card-border bg-[var(--bg)]">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                aria-expanded={showAdvanced}
+                className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-semibold text-text-secondary hover:text-text-primary"
+              >
+                <span>Advanced Options (Processing Fee &amp; Prepayment)</span>
+                {showAdvanced ? (
+                  <ChevronUp className="h-4 w-4 text-text-muted" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-text-muted" />
+                )}
+              </button>
+
+              {showAdvanced && (
+                <div className="grid grid-cols-1 gap-3 border-t border-card-border px-3.5 py-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="loan-proc-fee"
+                      className="mb-1 block text-[11px] font-semibold text-text-muted"
+                    >
+                      Processing Fee (%)
+                    </label>
+                    <input
+                      id="loan-proc-fee"
+                      type="number"
+                      min={0}
+                      max={15}
+                      step={0.1}
+                      value={processingFeeInput}
+                      onChange={(e) => setProcessingFeeInput(e.target.value)}
+                      placeholder="e.g. 0.5"
+                      className="input-field py-1.5 text-xs font-semibold tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="loan-prepay"
+                      className="mb-1 block text-[11px] font-semibold text-text-muted"
+                    >
+                      Extra Monthly Prepay (₹)
+                    </label>
+                    <input
+                      id="loan-prepay"
+                      type="number"
+                      min={0}
+                      step={500}
+                      value={extraPrepayInput}
+                      onChange={(e) => setExtraPrepayInput(e.target.value)}
+                      placeholder="e.g. 2000"
+                      className="input-field py-1.5 text-xs font-semibold tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Calculate & Reset Buttons */}
+            <div className="flex items-center gap-2.5 pt-1">
+              <button
+                type="submit"
+                className="btn-primary flex-1 py-2.5 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2"
+              >
+                <Calculator className="h-4 w-4" />
+                <span>Calculate EMI</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleReset}
+                className="btn-secondary py-2.5 px-4 text-xs sm:text-sm inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Reset</span>
+              </button>
+            </div>
+          </form>
+        </FrostedCard>
+
+        {/* Right: Clean Empty Prompt OR Emerald Result Card + On-Demand Drawers + Affordability (7 cols) */}
+        <div className="lg:col-span-7 space-y-4">
+          {!calculated ? (
+            <FrostedCard className="flex flex-col items-center justify-center py-14 px-6 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 text-primary border border-primary/20 mb-4">
+                <Calculator className="h-7 w-7" />
+              </div>
+              <h2 className="text-base font-bold text-text-primary">
+                Enter your loan terms to calculate exact EMI
+              </h2>
+              <p className="mt-1.5 max-w-md text-xs text-text-secondary leading-relaxed">
+                No pre-filled assumptions or fabricated estimates. Enter any loan amount (even a small
+                gadget EMI at 0% interest), rate, and duration on the left to inspect your monthly EMI,
+                affordability, and repayment schedule.
+              </p>
+            </FrostedCard>
+          ) : (
+            <>
+              {/* Premium Emerald-Glass Result Card */}
+              <EmeraldWalletCard
+                label="Monthly EMI"
+                statusLabel={
+                  calculated.isZeroInterest
+                    ? `0% No-Cost · ${formatTenureLabel(calculated.tenureMonths)}`
+                    : `${calculated.annualRate}% p.a. · ${formatTenureLabel(calculated.tenureMonths)}`
+                }
+                statusTone={calculated.isZeroInterest ? 'positive' : 'neutral'}
+                amount={calculated.emi}
+                subtitle={`Fixed monthly installment across ${calculated.tenureMonths} month${calculated.tenureMonths === 1 ? '' : 's'}`}
+                metrics={[
+                  { label: 'Principal', value: formatCurrency(calculated.principal) },
+                  { label: 'Total Interest', value: formatCurrency(calculated.totalInterest) },
+                  { label: 'Total Repayment', value: formatCurrency(calculated.totalRepayment) },
+                ]}
+                actionLabel="Repayment Schedule"
+                onAction={() => openDrawerAt('schedule')}
+              />
+
+              {/* Processing Fee & Effective Total Cost (explicitly separate) + Save Loan Action */}
+              <FrostedCard className="p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-5">
+                    <div>
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                        Processing Fee ({calculated.processingFeePercent}%)
+                      </p>
+                      <p className="mt-0.5 text-sm font-bold tabular-nums text-text-primary">
+                        {formatCurrency(calculated.processingFee)}
+                      </p>
+                    </div>
+                    <div className="h-7 w-px bg-card-border" aria-hidden="true" />
+                    <div>
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                        Total Effective Cost
+                      </p>
+                      <p className="mt-0.5 text-sm font-bold tabular-nums text-text-primary">
+                        {formatCurrency(calculated.effectiveTotalCost)}
+                      </p>
+                    </div>
+                    {calculated.prepayment.active && calculated.prepayment.monthsSaved > 0 && (
+                      <>
+                        <div className="h-7 w-px bg-card-border" aria-hidden="true" />
+                        <div>
+                          <p className="text-[10px] font-semibold uppercase tracking-wider text-positive">
+                            Prepayment Savings
+                          </p>
+                          <p className="mt-0.5 text-sm font-bold tabular-nums text-positive">
+                            {formatCurrency(calculated.prepayment.interestSaved)} ·{' '}
+                            {formatTenureLabel(calculated.prepayment.monthsSaved)} faster
+                          </p>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoanNameInput(`${activeConfig.label} Loan`);
+                      setShowSaveForm((v) => !v);
+                    }}
+                    className="btn-secondary py-1.5 px-3 text-xs inline-flex items-center gap-1.5"
+                  >
+                    <Bookmark className="h-3.5 w-3.5 text-primary" />
+                    <span>Save Loan</span>
+                  </button>
+                </div>
+
+                {showSaveForm && (
+                  <form
+                    onSubmit={handleSaveLoan}
+                    className="mt-3 flex flex-wrap items-center gap-2 border-t border-card-border pt-3"
+                  >
+                    <input
+                      type="text"
+                      value={loanNameInput}
+                      onChange={(e) => setLoanNameInput(e.target.value)}
+                      placeholder="Name this loan (e.g. Laptop No-Cost EMI)"
+                      className="input-field py-1.5 text-xs flex-1 min-w-[180px]"
+                      required
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingLoan}
+                      className="btn-primary py-1.5 px-3.5 text-xs inline-flex items-center gap-1.5"
+                    >
+                      {savingLoan ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <BookmarkCheck className="h-3.5 w-3.5" />
+                      )}
+                      <span>Confirm Save</span>
+                    </button>
+                  </form>
+                )}
+
+                {saveNotice && (
+                  <p className="mt-2.5 text-[11px] font-medium text-positive">{saveNotice}</p>
+                )}
+              </FrostedCard>
+
+              {/* 4 Progressive-Disclosure Drawer Triggers */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {(
+                  [
+                    { id: 'schedule', label: 'Repayment Schedule', icon: TableIcon },
+                    { id: 'prepayment', label: 'Prepayment Savings', icon: Zap },
+                    { id: 'breakdown', label: 'Principal vs Interest', icon: PieChart },
+                    { id: 'compare', label: 'Compare Loans', icon: Scale },
+                  ] as const
+                ).map((action) => (
+                  <button
+                    key={action.id}
+                    type="button"
+                    onClick={() => openDrawerAt(action.id)}
+                    className="flex flex-col items-start gap-1.5 rounded-2xl border border-card-border bg-[var(--card)]/95 p-3 text-left text-xs font-semibold text-text-primary shadow-[var(--shadow-soft)] transition-all hover:-translate-y-0.5 hover:border-primary/50 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  >
+                    <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                      <action.icon className="h-3.5 w-3.5" />
+                    </span>
+                    <span className="leading-tight">{action.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {/* Simple EMI Affordability Check */}
+              {affordability && (
+                <FrostedCard className="p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="h-4 w-4 text-primary" />
+                      <h3 className="text-xs font-bold uppercase tracking-wider text-text-primary">
+                        EMI Affordability Check
+                      </h3>
+                      <Badge
+                        variant={
+                          affordability.verdict === 'comfortable'
+                            ? 'positive'
+                            : affordability.verdict === 'high_risk'
+                              ? 'negative'
+                              : affordability.verdict === 'stretch'
+                                ? 'warning'
+                                : 'default'
+                        }
+                      >
+                        {affordability.label}
+                      </Badge>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingLedgerForAfford}
+                      onClick={() => void handleLoadLedgerForAffordability()}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-primary hover:underline"
+                    >
+                      {loadingLedgerForAfford ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Wallet className="h-3 w-3" />
+                      )}
+                      <span>Use my recorded income &amp; expenses</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-text-muted">
+                        Monthly Take-Home Income (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={affordIncomeInput}
+                        onChange={(e) => setAffordIncomeInput(e.target.value)}
+                        placeholder="Enter monthly income"
+                        className="input-field py-1.5 text-xs font-semibold tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-text-muted">
+                        Monthly Expenses (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={affordExpenseInput}
+                        onChange={(e) => setAffordExpenseInput(e.target.value)}
+                        placeholder="Enter monthly expenses"
+                        className="input-field py-1.5 text-xs font-semibold tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-text-secondary">{affordability.summary}</p>
+                  <p className="flex items-start gap-1.5 text-[11px] text-text-muted">
+                    <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      {affordSourceNote ? `${affordSourceNote} ` : ''}
+                      Assumes a 35%–40% EMI-to-income ceiling
+                      {existingSavedEmis > 0
+                        ? ` and includes ${formatCurrency(existingSavedEmis)}/mo from your ${savedLoans.length} saved loan(s). `
+                        : '. '}
+                      Simulated loans are never added to your transactions automatically.
+                    </span>
+                  </p>
+                </FrostedCard>
+              )}
             </>
+          )}
+
+          {/* Saved Custom Loans List (only shown when user has explicitly saved loans) */}
+          {savedLoans.length > 0 && (
+            <FrostedCard className="p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-text-primary">
+                  Saved Loans ({savedLoans.length})
+                </h3>
+                <span className="text-[11px] tabular-nums text-text-muted">
+                  Combined EMI: <strong>{formatCurrency(existingSavedEmis)}/mo</strong>
+                </span>
+              </div>
+              <ul className="divide-y divide-card-border">
+                {savedLoans.map((loan) => (
+                  <li
+                    key={loan.id}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs first:pt-0 last:pb-0"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleLoadSavedLoan(loan)}
+                      className="min-w-0 text-left hover:text-primary"
+                    >
+                      <p className="truncate font-semibold text-text-primary">{loan.name}</p>
+                      <p className="text-[11px] text-text-muted tabular-nums">
+                        {formatCurrency(loan.principal)} · {loan.interest_rate}% p.a. ·{' '}
+                        {formatTenureLabel(loan.tenure_months)}
+                      </p>
+                    </button>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span className="font-bold tabular-nums text-primary">
+                        {formatCurrency(loan.emi)}/mo
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(loan)}
+                        aria-label={`Delete saved loan ${loan.name}`}
+                        className="p-1 text-text-muted hover:text-negative"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </FrostedCard>
           )}
         </div>
       </div>
 
-      {/* Amortization Schedule Table */}
-      {calculation && (
-        <Card className="p-6">
-          <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-2">
-              <TableIcon className="w-5 h-5 text-primary" />
-              <h3 className="text-base font-bold text-text-primary">Amortization Schedule (First 24 Months)</h3>
-            </div>
-            <span className="text-xs text-text-muted">
-              Displaying initial 2 years of amortization breakdown
-            </span>
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-background-secondary text-text-muted uppercase font-semibold">
-                <tr>
-                  <th className="p-3 rounded-l-lg">Month</th>
-                  <th className="p-3">EMI Paid</th>
-                  <th className="p-3">Principal</th>
-                  <th className="p-3">Interest</th>
-                  <th className="p-3 rounded-r-lg">Remaining Balance</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-card-border/60">
-                {calculation.amortization.slice(0, 24).map((row) => (
-                  <tr key={row.month} className="hover:bg-card/50 transition-colors">
-                    <td className="p-3 font-semibold text-text-primary">Month {row.month}</td>
-                    <td className="p-3 font-mono">{formatCurrency(row.emi)}</td>
-                    <td className="p-3 font-mono text-positive">{formatCurrency(row.principal)}</td>
-                    <td className="p-3 font-mono text-negative">{formatCurrency(row.interest)}</td>
-                    <td className="p-3 font-mono font-medium text-text-primary">{formatCurrency(row.balance)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </Card>
+      {/* Lazy-Loaded Loan Details Drawer */}
+      {calculated && (
+        <Suspense fallback={null}>
+          <LoanDetailsDrawer
+            open={drawerOpen}
+            initialTab={drawerTab}
+            onClose={() => setDrawerOpen(false)}
+            result={calculated}
+            savedLoans={savedLoans}
+            onApplyExtraPrepayment={(amt) => {
+              setExtraPrepayInput(amt > 0 ? String(amt) : '');
+              computeFromCurrentInputs(amt);
+            }}
+          />
+        </Suspense>
       )}
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Delete Saved Loan"
+        description={`Remove "${deleteTarget?.name}" (${deleteTarget ? formatCurrency(deleteTarget.emi) : ''}/mo) from your saved loans?`}
+        confirmLabel="Delete"
+        danger
+        onConfirm={handleDeleteSavedLoan}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }
