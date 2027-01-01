@@ -3,7 +3,7 @@ from typing import List, Optional, Dict, Any
 
 class LoanRequest(BaseModel):
     principal: float = Field(..., gt=0, description="Loan principal amount")
-    annual_rate: float = Field(..., gt=0, le=100, description="Annual interest rate percentage")
+    annual_rate: float = Field(..., ge=0, le=100, description="Annual interest rate percentage")
     tenure_months: int = Field(..., gt=0, le=600, description="Loan tenure in months")
     processing_fee_percent: float = Field(default=0.5, ge=0, le=10)
     extra_monthly_prepayment: float = Field(default=0.0, ge=0)
@@ -22,3 +22,18 @@ class ScenarioRequest(BaseModel):
 class ChatRequest(BaseModel):
     session_id: str
     message: str
+
+class AuthChatRequest(ChatRequest):
+    pass
+
+class ClassifyRequest(BaseModel):
+    description: str = Field(..., min_length=1, max_length=500)
+    category_hint: str = Field(default="", max_length=100)
+
+class CorrectCategoryRequest(BaseModel):
+    transaction_id: str = Field(..., min_length=1, max_length=100)
+    category: str = Field(..., min_length=1, max_length=100)
+
+class ScenarioConversationRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=100)
+    message: str = Field(..., min_length=1, max_length=2000)
